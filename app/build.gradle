@@ -1,0 +1,31 @@
+plugins { id 'com.android.application'; id 'org.jetbrains.kotlin.android' }
+android {
+ namespace 'app.volna'
+ compileSdk 34
+ defaultConfig { applicationId 'app.volna'; minSdk 26; targetSdk 34; versionCode 28; versionName '2.7.7'; ndk { abiFilters 'arm64-v8a', 'armeabi-v7a', 'x86_64' } }
+ compileOptions { sourceCompatibility JavaVersion.VERSION_1_8; targetCompatibility JavaVersion.VERSION_1_8 }
+ packaging { jniLibs { useLegacyPackaging = true; keepDebugSymbols += ['**/libxray_exec.so', '**/libvolna_core.so'] } }
+ androidResources { noCompress += 'arsc' }
+ kotlinOptions { jvmTarget = '1.8' }
+}
+
+apply from: rootProject.file('scripts/xray-android.gradle')
+
+tasks.named('preBuild').configure {
+ doFirst {
+  def rustInputs = rootProject.fileTree('native-core') {
+   include 'src/**/*.rs', 'Cargo.toml', 'Cargo.lock', 'build-android.sh'
+  }
+  long rustTimestamp = rustInputs.files.collect { it.lastModified() }.max()
+  android.defaultConfig.ndk.abiFilters.each { abi ->
+   def library = file("src/main/jniLibs/${abi}/libvolna_core.so")
+   if (!library.isFile() || library.lastModified() < rustTimestamp) {
+    throw new GradleException("Missing or stale libvolna_core.so for ${abi}. Run native-core/build-android.sh.")
+   }
+  }
+  def armXray = file('src/main/jniLibs/armeabi-v7a/libxray_exec.so')
+  if (!armXray.isFile() || armXray.lastModified() < rootProject.file('scripts/build-xray-armv7.sh').lastModified()) {
+   throw new GradleException('Missing or stale libxray_exec.so for armeabi-v7a. Run scripts/build-xray-armv7.sh.')
+  }
+ }
+}

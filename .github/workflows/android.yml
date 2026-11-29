@@ -1,0 +1,70 @@
+name: Android
+on: [push, pull_request]
+permissions:
+  contents: read
+jobs:
+  release-tool:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Test release manifests and patches
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y python3-cryptography
+          /usr/bin/python3 tests/test_release_tool.py -v
+  build:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - name: Test Rust crypto and its JNI bindings
+        run: |
+          export CARGO_TARGET_DIR="$RUNNER_TEMP/volna-host"
+          cargo test --locked --manifest-path native-core/Cargo.toml
+          cargo build --locked --manifest-path native-core/Cargo.toml
+          mkdir -p build/tests
+          javac -d build/tests app/src/main/java/app/volna/NativeCrypto.java tests/NativeCryptoTest.java
+          java -Xcheck:jni -Djava.library.path="$CARGO_TARGET_DIR/debug" -cp build/tests app.volna.NativeCryptoTest
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.27.3'
+          cache: false
+      - uses: android-actions/setup-android@v3
+      - run: sdkmanager "platforms;android-34" "build-tools;35.0.0" "ndk;27.2.12479018"
+      - run: rustup target add aarch64-linux-android armv7-linux-androideabi x86_64-linux-android
+      - run: ANDROID_NDK_HOME="$ANDROID_HOME/ndk/27.2.12479018" bash native-core/build-android.sh
+      - run: |
+          mkdir -p build/tests
+          javac -d build/tests app/src/main/java/app/volna/TgWebMsgSplitter.java tests/FramingTest.java
+          java -cp build/tests app.volna.FramingTest
+          javac -d build/tests app/src/main/java/app/volna/{RawWebSocket,Dns}.java tests/RawWebSocketTest.java
+          java -cp build/tests app.volna.RawWebSocketTest
+      - run: ANDROID_NDK_HOME="$ANDROID_HOME/ndk/27.2.12479018" bash scripts/build-xray-armv7.sh
+      - run: bash gradlew assembleDebug
+      - name: Check APK resources for Android 11+
+        run: |
+          "$ANDROID_HOME/build-tools/35.0.0/zipalign" -c 4 app/build/outputs/apk/debug/app-debug.apk
+          python3 - <<'PY_CHECK'
+          from struct import unpack
+          from zipfile import ZIP_STORED, ZipFile
+
+          path = "app/build/outputs/apk/debug/app-debug.apk"
+          with ZipFile(path) as apk, open(path, "rb") as stream:
+              entry = apk.getinfo("resources.arsc")
+              stream.seek(entry.header_offset + 26)
+              name_size, extra_size = unpack("<HH", stream.read(4))
+              offset = entry.header_offset + 30 + name_size + extra_size
+              if entry.compress_type != ZIP_STORED or offset % 4:
+                  raise SystemExit("resources.arsc must be stored and aligned to 4 bytes")
+          PY_CHECK
+      - uses: actions/upload-artifact@v4
+        with:
+          name: volna-debug
+          path: app/build/outputs/apk/debug/*.apk
