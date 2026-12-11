@@ -1,15 +1,15 @@
 package app.volna;
 
-import java.io.ByteArrayOutputStream;
+import java.io.FilterInputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
 import java.net.Socket;
-import java.nio.ByteBuffer;
+import java.net.SocketTimeoutException;
 import java.security.MessageDigest;
 import java.security.SecureRandom;
-import java.util.Arrays;
 import java.util.Locale;
+import java.util.concurrent.TimeUnit;
 
 
 
@@ -23,10 +23,16 @@ public class RawWebSocket {
     private static final int OP_PONG   = 0xA;
     private static final int MAX_MESSAGE_BYTES = 16 * 1024 * 1024;
 
-    private static final int MASK_CHUNK_BYTES = 32 * 1024;
+    private static final int BUFFER_BYTES = 8 * 1024;
 
     private final byte[] sendMask = new byte[4];
     private byte[] maskedChunk;
+    private byte[] controlPayload;
+    private int frameRemaining;
+    private int messageBytes;
+    private boolean receivingFragments;
+    private boolean sendingFragments;
+    private boolean outputPending;
     private final InputStream in;
     private final OutputStream out;
     private final Socket socket;
@@ -35,34 +41,43 @@ public class RawWebSocket {
 
     RawWebSocket(Socket socket) throws IOException {
         this.socket = socket;
-        this.in = new java.io.BufferedInputStream(socket.getInputStream(), 16384);
-        this.out = new java.io.BufferedOutputStream(socket.getOutputStream(), 16384);
+        this.in = new java.io.BufferedInputStream(new FilterInputStream(socket.getInputStream()) {
+            @Override public int read(byte[] buffer, int offset, int length) throws IOException {
+                if (readDeadline != 0) socket.setSoTimeout(remainingMillis(readDeadline));
+                return in.read(buffer, offset, length);
+            }
+        }, BUFFER_BYTES);
+        this.out = new java.io.BufferedOutputStream(socket.getOutputStream(), BUFFER_BYTES);
     }
 
     private long readDeadline;
 
-    void setReadDeadline(int millis) throws IOException {
-        readDeadline = System.nanoTime() + java.util.concurrent.TimeUnit.MILLISECONDS.toNanos(millis);
-        socket.setSoTimeout(millis);
+    void setReadDeadline(int millis) {
+        readDeadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(millis);
     }
 
-    private void enforceReadDeadline() throws IOException {
-        if (readDeadline == 0) return;
-        long remaining = readDeadline - System.nanoTime();
-        if (remaining <= 0) throw new java.net.SocketTimeoutException("WebSocket read deadline");
-        socket.setSoTimeout((int) Math.max(1, java.util.concurrent.TimeUnit.NANOSECONDS.toMillis(remaining)));
+    private static int remainingMillis(long deadline) throws SocketTimeoutException {
+        long remaining = deadline - System.nanoTime();
+        if (remaining <= 0) throw new SocketTimeoutException("WebSocket deadline");
+        return (int) Math.max(1, TimeUnit.NANOSECONDS.toMillis(remaining));
+    }
+
+    private void enforceReadDeadline() throws SocketTimeoutException {
+        if (readDeadline != 0 && readDeadline - System.nanoTime() <= 0)
+            throw new SocketTimeoutException("WebSocket read deadline");
     }
 
     static RawWebSocket cloudflare80(String host, int timeout) throws Exception {
+        long deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(timeout);
         Socket raw = new Socket();
         try {
-            String address = Dns.resolve(host);
+            String address = Dns.resolve(host, remainingMillis(deadline));
             if (address == null) throw new IOException("DNS: " + host);
-            raw.connect(new java.net.InetSocketAddress(address, 80), timeout);
-            raw.setSoTimeout(timeout);
+            raw.connect(new java.net.InetSocketAddress(address, 80), remainingMillis(deadline));
             raw.setTcpNoDelay(true);
             raw.setKeepAlive(true);
             RawWebSocket ws = new RawWebSocket(raw);
+            ws.readDeadline = deadline;
             byte[] keyBytes = new byte[16];
             rng.nextBytes(keyBytes);
             String wsKey = java.util.Base64.getEncoder().encodeToString(keyBytes);
@@ -91,6 +106,7 @@ public class RawWebSocket {
             int headerLines = 0;
             int headerChars = 0;
             while (true) {
+                ws.enforceReadDeadline();
                 String line = readLine(ws.in);
                 if (line == null || line.isEmpty()) break;
                 headerLines++;
@@ -125,6 +141,8 @@ public class RawWebSocket {
                     ws.closeQuiet();
                     throw new IOException("Invalid WebSocket upgrade response");
                 }
+                ws.enforceReadDeadline();
+                ws.readDeadline = 0;
                 raw.setSoTimeout(0);
                 return ws;
             }
@@ -173,116 +191,127 @@ public class RawWebSocket {
         return sb.length() > 0 ? sb.toString() : null;
     }
 
-    /** The caller retains the array and must keep its contents stable until this call returns. */
     public void send(byte[] data) throws IOException {
-        if (closed) throw new IOException("closed");
         synchronized (out) {
-            writeFrame(OP_BINARY, data);
-            out.flush();
+            requireOpen();
+            if (sendingFragments) throw new IOException("Incomplete outgoing WebSocket message");
+            writeFrame(OP_BINARY, true, data, 0, data.length);
+            flush();
         }
     }
 
-    /** The caller must keep the list and its payloads stable until this call returns. */
-    public void sendBatch(java.util.List<byte[]> parts) throws IOException {
-        if (closed) throw new IOException("closed");
+    void writeFragment(byte[] data, int offset, int length, boolean last) throws IOException {
         synchronized (out) {
-            for (byte[] p : parts) writeFrame(OP_BINARY, p);
-            out.flush();
+            requireOpen();
+            writeFrame(sendingFragments ? OP_CONT : OP_BINARY, last, data, offset, length);
+            sendingFragments = !last;
         }
     }
 
-    public byte[] recv() throws IOException {
-        ByteArrayOutputStream fragmented = null;
+    void flush() throws IOException {
+        synchronized (out) {
+            if (outputPending) {
+                out.flush();
+                outputPending = false;
+            }
+        }
+    }
+
+    int read(byte[] buffer) throws IOException {
+        if (buffer.length == 0) throw new IllegalArgumentException("Empty WebSocket buffer");
         while (!closed) {
-            Frame f = readFrame();
-
-            if (f.opcode == OP_CLOSE) {
-                closed = true;
-                try {
-                    byte[] closeData = f.payload.length >= 2 ? Arrays.copyOf(f.payload, 2) : new byte[0];
-                    synchronized (out) {
-                        writeFrame(OP_CLOSE, closeData);
-                        out.flush();
-                    }
-                } catch (Exception ignored) {}
-                closeQuiet();
-                return null;
-            }
-            if (f.opcode == OP_PING) {
-                synchronized (out) {
-                    writeFrame(OP_PONG, f.payload);
-                    out.flush();
-                }
-                continue;
-            }
-            if (f.opcode == OP_PONG) continue;
-
-            if (f.opcode == OP_TEXT || f.opcode == OP_BINARY) {
-                if (fragmented != null) throw new IOException("Unexpected WebSocket data frame");
-                if (f.fin) return f.payload;
-                fragmented = new ByteArrayOutputStream(Math.min(MAX_MESSAGE_BYTES, Math.max(1024, f.payload.length * 2)));
-                fragmented.write(f.payload, 0, f.payload.length);
-                continue;
+            enforceReadDeadline();
+            if (frameRemaining > 0) {
+                int count = in.read(buffer, 0, Math.min(buffer.length, frameRemaining));
+                if (count < 0) throw new IOException("Incomplete WebSocket frame");
+                frameRemaining -= count;
+                return count;
             }
 
-            if (f.opcode == OP_CONT) {
-                if (fragmented == null) throw new IOException("unexpected WS continuation");
-                if (fragmented.size() + f.payload.length > MAX_MESSAGE_BYTES) throw new IOException("WS message too large");
-                fragmented.write(f.payload, 0, f.payload.length);
-                if (f.fin) return fragmented.toByteArray();
+            int flags = readByte();
+            int size = readByte();
+            boolean last = (flags & 0x80) != 0;
+            int opcode = flags & 0x0F;
+            if ((flags & 0x70) != 0 || (size & 0x80) != 0)
+                throw new IOException("Invalid WebSocket frame flags");
+            if (opcode != OP_CONT && opcode != OP_TEXT && opcode != OP_BINARY
+                    && opcode != OP_CLOSE && opcode != OP_PING && opcode != OP_PONG)
+                throw new IOException("Invalid WebSocket opcode");
+
+            long length = size & 0x7F;
+            if (length == 126) {
+                length = (readByte() << 8) | readByte();
+            } else if (length == 127) {
+                length = readByte();
+                if (length >= 128) throw new IOException("Invalid WebSocket length");
+                for (int i = 1; i < 8; i++) length = (length << 8) | readByte();
+            }
+            if (length > MAX_MESSAGE_BYTES) throw new IOException("WS frame too large: " + length);
+            if ((opcode & 0x8) != 0) {
+                if (!last || length > 125 || (opcode == OP_CLOSE && length == 1))
+                    throw new IOException("Invalid WebSocket control frame");
+                readControl(opcode, (int) length);
                 continue;
             }
 
+            if (receivingFragments != (opcode == OP_CONT))
+                throw new IOException("Unexpected WebSocket data frame");
+            messageBytes += (int) length;
+            if (messageBytes > MAX_MESSAGE_BYTES) throw new IOException("WS message too large");
+            receivingFragments = !last;
+            if (last) messageBytes = 0;
+            frameRemaining = (int) length;
         }
-        return null;
+        return -1;
+    }
+
+    private int readByte() throws IOException {
+        enforceReadDeadline();
+        int value = in.read();
+        if (value < 0) throw new IOException("EOF");
+        return value;
+    }
+
+    private void readControl(int opcode, int length) throws IOException {
+        if (controlPayload == null) controlPayload = new byte[125];
+        for (int offset = 0; offset < length;) {
+            enforceReadDeadline();
+            int count = in.read(controlPayload, offset, length - offset);
+            if (count < 0) throw new IOException("Incomplete WebSocket control frame");
+            offset += count;
+        }
+        if (opcode == OP_PONG) return;
+        if (opcode == OP_CLOSE) {
+            closed = true;
+            try {
+                synchronized (out) {
+                    writeFrame(OP_CLOSE, true, controlPayload, 0, Math.min(2, length));
+                    flush();
+                }
+            } catch (IOException ignored) {
+            } finally {
+                closeQuiet();
+            }
+            return;
+        }
+        synchronized (out) {
+            requireOpen();
+            writeFrame(OP_PONG, true, controlPayload, 0, length);
+            flush();
+        }
     }
 
     public void abort() { closed=true; closeQuiet(); }
 
     private void closeQuiet() { try { socket.close(); } catch (Exception ignored) {} }
 
-    private Frame readFrame() throws IOException {
-        enforceReadDeadline();
-        byte[] h = readExactly(2);
-        boolean fin = (h[0] & 0x80) != 0;
-        int opcode = h[0] & 0x0F;
-        if ((h[0] & 0x70) != 0 || (h[1] & 0x80) != 0)
-            throw new IOException("Invalid WebSocket frame flags");
-        if (opcode != OP_CONT && opcode != OP_TEXT && opcode != OP_BINARY &&
-                opcode != OP_CLOSE && opcode != OP_PING && opcode != OP_PONG)
-            throw new IOException("Invalid WebSocket opcode");
-        long length = h[1] & 0x7F;
-        if (length == 126) {
-            byte[] ext = readExactly(2);
-            length = ((ext[0] & 0xFFL) << 8) | (ext[1] & 0xFFL);
-        } else if (length == 127) {
-            byte[] ext = readExactly(8);
-            length = ByteBuffer.wrap(ext).getLong();
-            if (length < 0) throw new IOException("invalid WS length");
-        }
-        if (length > MAX_MESSAGE_BYTES) throw new IOException("WS frame too large: " + length);
-        if ((opcode & 0x8) != 0 && (!fin || length > 125)) throw new IOException("invalid WS control frame");
-        if (opcode == OP_CLOSE && length == 1) throw new IOException("Invalid WebSocket close frame");
-        return new Frame(fin, opcode, readExactly((int) length));
+    private void requireOpen() throws IOException {
+        if (closed) throw new IOException("closed");
     }
 
-    private byte[] readExactly(int n) throws IOException {
-        byte[] buf = new byte[n];
-        int off = 0;
-        while (off < n) {
-            int r;
-            try { enforceReadDeadline(); r = in.read(buf, off, n - off); }
-            catch(java.net.SocketTimeoutException e) { if(off>0)throw new IOException("Incomplete WebSocket frame",e);throw e; }
-            if (r == -1) throw new IOException("EOF");
-            off += r;
-        }
-        return buf;
-    }
-
-    private void writeFrame(int opcode, byte[] data) throws IOException {
-        int length = data.length;
+    private void writeFrame(int opcode, boolean last, byte[] data, int start, int length) throws IOException {
         rng.nextBytes(sendMask);
-        out.write(0x80 | opcode);
+        out.write((last ? 0x80 : 0) | opcode);
         if (length < 126) {
             out.write(0x80 | length);
         } else if (length < 65536) {
@@ -295,22 +324,21 @@ public class RawWebSocket {
                 out.write((int) ((long) length >>> shift));
         }
         out.write(sendMask);
+        outputPending = true;
         if (length == 0) return;
 
-        if (maskedChunk == null) maskedChunk = new byte[MASK_CHUNK_BYTES];
+        int needed = Math.min(BUFFER_BYTES, length);
+        if (maskedChunk == null || maskedChunk.length < needed) {
+            int capacity = Math.max(256, Integer.highestOneBit(needed - 1) << 1);
+            maskedChunk = new byte[capacity];
+        }
         for (int offset = 0; offset < length;) {
             int count = Math.min(maskedChunk.length, length - offset);
-            // Full chunks are a multiple of four, so every chunk starts at mask byte zero.
             for (int i = 0; i < count; i++)
-                maskedChunk[i] = (byte) (data[offset + i] ^ sendMask[i & 3]);
+                maskedChunk[i] = (byte) (data[start + offset + i] ^ sendMask[(offset + i) & 3]);
             out.write(maskedChunk, 0, count);
             offset += count;
         }
-    }
-
-    private static final class Frame {
-        final boolean fin; final int opcode; final byte[] payload;
-        Frame(boolean fin, int opcode, byte[] payload) { this.fin = fin; this.opcode = opcode; this.payload = payload; }
     }
 
     public static class WsRedirectException extends IOException {

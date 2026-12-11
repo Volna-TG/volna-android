@@ -19,12 +19,16 @@ final class ProxyProfile {
     }
 
     static ProxyProfile parse(String link) {
+        if (link.regionMatches(true, 0, "vless://", 0, 8)) {
+            VlessProfile profile = VlessProfile.parse(link);
+            try {
+                return new ProxyProfile(profile.host, profile.label(), profile.outbound());
+            } catch (org.json.JSONException invalid) {
+                throw new IllegalArgumentException("Не удалось подготовить профиль VLESS");
+            }
+        }
         try {
             URI uri = new URI(link);
-            if ("vless".equalsIgnoreCase(uri.getScheme())) {
-                VlessProfile profile = VlessProfile.parse(link);
-                return new ProxyProfile(profile.host, profile.label(), profile.outbound());
-            }
             if (!"hy2".equalsIgnoreCase(uri.getScheme()) && !"hysteria2".equalsIgnoreCase(uri.getScheme()))
                 throw new IllegalArgumentException();
             String host = uri.getHost(), auth = uri.getUserInfo();

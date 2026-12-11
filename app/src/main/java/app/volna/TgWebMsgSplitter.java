@@ -1,18 +1,18 @@
 package app.volna;
 
-import java.io.ByteArrayOutputStream;
-import java.util.ArrayList;
-import java.util.Arrays;
-import java.util.Collections;
-import java.util.List;
+import java.io.IOException;
 
 final class TgWebMsgSplitter {
+    interface Sink {
+        void write(byte[] buffer, int offset, int length, boolean last) throws IOException;
+    }
+
     private static final int LIMIT = 16 * 1024 * 1024;
     private final boolean abridged;
     private final byte[] header = new byte[4];
+    private final byte[] encryptedHeader = new byte[4];
     private int headerSize;
-    private int expected;
-    private ByteArrayOutputStream pending;
+    private int remaining;
     private boolean passthrough;
 
     TgWebMsgSplitter(int tag) {
@@ -20,46 +20,44 @@ final class TgWebMsgSplitter {
         passthrough = !abridged && tag != 0xeeeeeeee && tag != 0xdddddddd;
     }
 
-    List<byte[]> split(byte[] encrypted, byte[] plain) {
-        if (encrypted.length != plain.length) throw new IllegalArgumentException("Frame buffer lengths differ");
-        if (encrypted.length == 0) return Collections.emptyList();
-        if (passthrough) return Collections.singletonList(encrypted);
-        List<byte[]> frames = new ArrayList<>();
-        int offset = 0;
-        while (offset < encrypted.length) {
+    boolean needsPlaintext(int length) {
+        return !passthrough && length > remaining;
+    }
+
+    void split(byte[] encrypted, byte[] plain, int length, Sink sink) throws IOException {
+        if (length < 0 || length > encrypted.length || (needsPlaintext(length) && (plain == null || length > plain.length)))
+            throw new IllegalArgumentException("Invalid frame buffer length");
+        for (int offset = 0; offset < length;) {
             int start = offset;
-            if (expected == 0) {
-                while (offset < plain.length && headerSize < headerLength()) {
-                    header[headerSize++] = plain[offset++];
-                }
-                if (headerSize == headerLength()) {
-                    expected = frameLength();
-                    if (expected <= headerSize || expected > LIMIT) {
-                        passthrough = true;
-                        if (pending != null) frames.add(pending.toByteArray());
-                        frames.add(slice(encrypted, start, encrypted.length));
-                        pending = null;
-                        break;
-                    }
-                }
+            if (passthrough) {
+                sink.write(encrypted, start, length - start, true);
+                return;
             }
-            int buffered = pending == null ? 0 : pending.size();
-            if (expected != 0) offset = start + Math.min(encrypted.length - start, expected - buffered);
-            if (expected != 0 && buffered + offset - start == expected) {
-                if (pending == null) frames.add(slice(encrypted, start, offset));
-                else {
-                    pending.write(encrypted, start, offset - start);
-                    frames.add(pending.toByteArray());
-                    pending = null;
+            if (remaining == 0) {
+                int carried = headerSize;
+                while (offset < length && headerSize < headerLength()) {
+                    header[headerSize] = plain[offset];
+                    encryptedHeader[headerSize++] = encrypted[offset++];
                 }
+                if (headerSize < headerLength()) return;
+
+                int payload = payloadLength();
+                if (payload <= 0 || payload > LIMIT - headerSize) {
+                    if (carried > 0) sink.write(encryptedHeader, 0, carried, true);
+                    headerSize = 0;
+                    passthrough = true;
+                    sink.write(encrypted, start, length - start, true);
+                    return;
+                }
+                remaining = payload;
                 headerSize = 0;
-                expected = 0;
-            } else {
-                if (pending == null) pending = new ByteArrayOutputStream(Math.max(4, offset - start));
-                pending.write(encrypted, start, offset - start);
+                if (carried > 0) sink.write(encryptedHeader, 0, carried, false);
             }
+            int count = Math.min(length - offset, remaining);
+            remaining -= count;
+            offset += count;
+            sink.write(encrypted, start, offset - start, remaining == 0);
         }
-        return frames;
     }
 
     private int headerLength() {
@@ -67,25 +65,19 @@ final class TgWebMsgSplitter {
         return headerSize == 0 || (header[0] & 127) != 127 ? 1 : 4;
     }
 
-    private int frameLength() {
+    private int payloadLength() {
         if (abridged) {
             int words = headerSize == 1 ? header[0] & 127 :
                     (header[1] & 255) | ((header[2] & 255) << 8) | ((header[3] & 255) << 16);
-            return headerSize + words * 4;
+            return words * 4;
         }
-        return 4 + ((header[0] & 255) | ((header[1] & 255) << 8)
-                | ((header[2] & 255) << 16) | ((header[3] & 127) << 24));
+        return (header[0] & 255) | ((header[1] & 255) << 8)
+                | ((header[2] & 255) << 16) | ((header[3] & 127) << 24);
     }
 
-    private static byte[] slice(byte[] data, int start, int end) {
-        return start == 0 && end == data.length ? data : Arrays.copyOfRange(data, start, end);
-    }
-
-    List<byte[]> flush() {
-        if (pending == null) return Collections.emptyList();
-        byte[] tail = pending.toByteArray();
-        pending = null;
-        expected = headerSize = 0;
-        return Collections.singletonList(tail);
+    void finish(Sink sink) throws IOException {
+        if (headerSize > 0 || remaining > 0) sink.write(encryptedHeader, 0, headerSize, true);
+        headerSize = 0;
+        remaining = 0;
     }
 }

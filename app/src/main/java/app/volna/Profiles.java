@@ -232,6 +232,7 @@ public final class Profiles {
     public static int importInput(Context context, String raw) throws Exception {
         String source = "";
         String body = raw.trim();
+        if (body.isEmpty()) throw new IllegalArgumentException("Вставьте ссылку на профиль или HTTPS-подписку");
         if (body.length() > MAX_BYTES) throw new IllegalArgumentException("Список слишком большой");
         if (body.regionMatches(true, 0, "https://", 0, 8)) {
             source = body;
@@ -286,14 +287,25 @@ public final class Profiles {
             } catch (IllegalArgumentException ignored) {}
         }
         LinkedHashSet<String> links = new LinkedHashSet<>();
+        IllegalArgumentException firstError = null;
         for (String line : body.split("\\r?\\n")) {
             String link = line.trim();
             if (link.length() > 8192) continue;
-            try { ProxyProfile.parse(link); } catch (Exception unsupported) { continue; }
+            try {
+                ProxyProfile.parse(link);
+            } catch (IllegalArgumentException unsupported) {
+                if (firstError == null && (link.regionMatches(true, 0, "vless://", 0, 8)
+                        || link.regionMatches(true, 0, "hysteria2://", 0, 12)
+                        || link.regionMatches(true, 0, "hy2://", 0, 6))) firstError = unsupported;
+                continue;
+            }
             links.add(link);
             if (links.size() > MAX_PROFILES) throw new IllegalArgumentException("В подписке больше 256 профилей");
         }
-        if (links.isEmpty()) throw new IllegalArgumentException("Нет совместимых профилей VLESS или Hysteria 2");
+        if (links.isEmpty()) {
+            if (firstError != null) throw firstError;
+            throw new IllegalArgumentException("Нет совместимых профилей VLESS или Hysteria 2");
+        }
         return links;
     }
 

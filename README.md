@@ -1,5 +1,5 @@
 <p align="center"><img src="docs/assets/wave.svg" width="100%" alt="Волна — прокси для Telegram на Android"></p>
-<p align="center"><img src="docs/assets/version.svg" alt="2.7.8"> <img src="docs/assets/platform.svg" alt="Android 8+"> <img src="docs/assets/license.svg" alt="MIT"> <img src="docs/assets/build.svg" alt="Gradle"></p>
+<p align="center"><img src="docs/assets/version.svg" alt="2.7.9"> <img src="docs/assets/platform.svg" alt="Android 8+"> <img src="docs/assets/license.svg" alt="MIT"> <img src="docs/assets/build.svg" alt="Gradle"></p>
 
 При переходе с 2.7.7 установите APK вручную один раз. Новая «Волна» появится рядом со старой и будет получать следующие версии через «Проверить обновления».
 <p align="center"><a href="../../releases/latest">Скачать APK</a> · <a href="README.en.md">English</a> · <a href="https://t.me/TgUnlock2026">Канал проекта</a></p>
@@ -15,7 +15,7 @@
 | Режим | Как идёт трафик |
 | --- | --- |
 | Стандарт | Telegram → локальный SOCKS5 → MTProto через WebSocket через Cloudflare, порт 80. Шифрование Telegram сохраняется. Дополнительного TLS на этом участке нет. |
-| Профили | Telegram → локальный SOCKS5 с паролем → Xray. Поддерживаются VLESS Reality с TCP, XHTTP и gRPC, а также Hysteria 2 по QUIC. |
+| Профили | Telegram → локальный SOCKS5 с паролем → Xray. Поддерживаются VLESS Reality с TCP, XHTTP и gRPC, VLESS через WebSocket + TLS и Hysteria 2 по QUIC. |
 | Напрямую через VPN | При включённой настройке новые соединения идут к Telegram через VPN, доступный «Волне». Локальный адрес в Telegram сохраняется. |
 
 ### Профили и обновления
@@ -42,7 +42,7 @@
 
 <details><summary>Подключение, VPN, смена темы и волна по пяти касаниям</summary>
 
-Сцену с волной открывают пять быстрых нажатий на название приложения. Диалог поддержки можно сразу закрыть, после первого показа это запоминается. Экранные эффекты учитывают настройку анимации устройства.
+Сцену с волной открывают пять быстрых нажатий на название приложения. На главном экране доступна пошаговая справка, а поддержка проекта находится в настройках. Экранные эффекты учитывают настройку анимации устройства.
 
 </details>
 

@@ -1,3 +1,4 @@
+mod buffer;
 mod crypto;
 
 use jni::objects::{JByteArray, JClass, JObject};

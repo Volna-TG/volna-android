@@ -10,6 +10,12 @@ public final class Prefs {
   if (secret.matches("[a-f0-9]{32}")) {
    if (!secret.equals(pendingSecret)) return secret;
   } else {
+   secret = generateSecret();
+  }
+  pendingSecret = prefs.edit().putString("secret", secret).commit() ? null : secret;
+  return secret;
+ }
+ private static String generateSecret() {
    byte[] bytes = new byte[16];
    new SecureRandom().nextBytes(bytes);
    StringBuilder hex = new StringBuilder(32);
@@ -17,10 +23,20 @@ public final class Prefs {
     hex.append(Character.forDigit((value & 255) >>> 4, 16));
     hex.append(Character.forDigit(value & 15, 16));
    }
-   secret = hex.toString();
+   return hex.toString();
+ }
+ static synchronized boolean rotateSecret(Context context) {
+  SharedPreferences prefs = get(context);
+  String previous = secret(context);
+  int confirmed = prefs.getInt("telegram_confirmed_port", -1);
+  if (!prefs.edit().putString("secret", generateSecret()).remove("telegram_confirmed_port").commit()) {
+   SharedPreferences.Editor restore = prefs.edit().putString("secret", previous);
+   if (confirmed >= 0) restore.putInt("telegram_confirmed_port", confirmed);
+   restore.apply();
+   return false;
   }
-  pendingSecret = prefs.edit().putString("secret", secret).commit() ? null : secret;
-  return secret;
+  pendingSecret = null;
+  return true;
  }
  static int localPort(Context context) {
   SharedPreferences prefs = get(context);

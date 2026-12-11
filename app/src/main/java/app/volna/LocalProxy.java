@@ -12,7 +12,7 @@ final class LocalProxy implements AutoCloseable {
 
     private final ServerSocket server;
     private final ThreadPoolExecutor workers = new ThreadPoolExecutor(
-            0, 40, 30, TimeUnit.SECONDS, new SynchronousQueue<>(), task -> {
+            0, 40, 5, TimeUnit.SECONDS, new SynchronousQueue<>(), task -> {
         Thread thread = new Thread(task, "volna-local-client");
         thread.setDaemon(true);
         return thread;
@@ -74,10 +74,11 @@ final class LocalProxy implements AutoCloseable {
     interface Shutdown { void run() throws IOException; }
 
     static void forward(Socket client, java.io.InputStream upstreamInput, java.io.OutputStream upstreamOutput,
-                        Shutdown shutdownUpstream, java.io.Closeable upstream) throws IOException {
+                        Shutdown shutdownUpstream, java.io.Closeable upstream,
+                        Runnable onSent, Runnable onReceived) throws IOException {
         Thread upload = new Thread(() -> {
             try {
-                copy(client.getInputStream(), upstreamOutput);
+                copy(client.getInputStream(), upstreamOutput, onSent);
                 shutdownUpstream.run();
             } catch (IOException failure) {
                 try { upstream.close(); } catch (IOException ignored) { }
@@ -85,13 +86,17 @@ final class LocalProxy implements AutoCloseable {
         }, "volna-local-upload");
         upload.setDaemon(true);
         upload.start();
-        try { copy(upstreamInput, client.getOutputStream()); }
+        try { copy(upstreamInput, client.getOutputStream(), onReceived); }
         finally { close(client); }
     }
 
-    private static void copy(java.io.InputStream input, java.io.OutputStream output) throws IOException {
+    private static void copy(java.io.InputStream input, java.io.OutputStream output,
+                             Runnable onTraffic) throws IOException {
         byte[] buffer = new byte[16 * 1024];
-        for (int length; (length = input.read(buffer)) != -1;) output.write(buffer, 0, length);
+        for (int length; (length = input.read(buffer)) != -1;) {
+            output.write(buffer, 0, length);
+            onTraffic.run();
+        }
     }
 
     private static void close(Socket socket) {

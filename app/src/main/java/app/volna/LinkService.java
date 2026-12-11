@@ -22,7 +22,9 @@ public final class LinkService extends Service {
  static final String OPEN_TELEGRAM = "app.volna.OPEN_PROXY";
  private final Set<String> failedRoutes = new java.util.LinkedHashSet<>();
  private static final int RECOVERY_MINUTES = 5;
- private static final ExecutorService probes = Executors.newSingleThreadExecutor();
+ private static final ThreadPoolExecutor probes = new ThreadPoolExecutor(1, 1, 10,
+         TimeUnit.SECONDS, new LinkedBlockingQueue<>());
+ static { probes.allowCoreThreadTimeOut(true); }
  private ScheduledFuture<?> recoveryTask, rotationTask;
  private boolean checkingXray;
  private final java.util.concurrent.atomic.AtomicBoolean backgroundCheckQueued = new java.util.concurrent.atomic.AtomicBoolean();
@@ -69,12 +71,33 @@ public final class LinkService extends Service {
     checkedStall = false;
     TgWebEngine active = standard;
     if (active != null) active.resetTraffic();
+    if (xray != null) xray.resetTraffic();
     refreshStage();
+    watchTraffic();
     notifyState();
     resultOnMain(result, true);
    } catch (java.io.IOException busy) {
     resultOnMain(result, false);
    }
+  });
+ }
+
+ static void rotatePassword(Context context, java.util.function.Consumer<Boolean> result) {
+  Context app = context.getApplicationContext();
+  serial.execute(() -> {
+   boolean saved = Prefs.rotateSecret(app);
+   LinkService service = live;
+   if (saved && service != null && !service.destroyed) {
+    service.attachRoute();
+    service.telegramConfigured = false;
+    service.lastTraffic = service.awaitingReply = 0;
+    service.checkedStall = false;
+    if (service.standard != null) service.standard.resetTraffic();
+    if (service.xray != null) service.xray.resetTraffic();
+    service.refreshStage();
+    service.notifyState();
+   }
+   new Handler(Looper.getMainLooper()).post(() -> result.accept(saved));
   });
  }
 
@@ -103,13 +126,13 @@ public final class LinkService extends Service {
   byte[] password = Prefs.socksPassword(this).getBytes(java.nio.charset.StandardCharsets.US_ASCII);
   if (mt != null && mt.isRunning()) proxy.setRoute(client -> mt.handleClient(client, password));
   else if (socks != null && socks.isRunning()) proxy.setRoute(client -> socks.forward(client, password, () -> {
-   if (!getSystemService(PowerManager.class).isInteractive() && backgroundCheckQueued.compareAndSet(false, true)) {
+   if (!screenInteractive && backgroundCheckQueued.compareAndSet(false, true)) {
     serial.schedule(() -> {
      backgroundCheckQueued.set(false);
      if (!destroyed && !halted && socks == xray && fallbackEnabled()) checkXray(socks);
     }, 8, TimeUnit.SECONDS);
    }
-  }));
+  }, this::queueTrafficUpdate));
   else proxy.setRoute(null);
  }
  public volatile String error="";
@@ -119,7 +142,11 @@ public final class LinkService extends Service {
  private volatile boolean backupActive;
  private int failures;
  private volatile long networkGeneration;
- private long downlink, uplink, lastTraffic, awaitingReply;
+ private static final long TRAFFIC_ACTIVE_MS = 40_000;
+ private static final long STALL_MS = 9_000;
+ private long lastTraffic, awaitingReply;
+ private volatile boolean screenInteractive;
+ private final java.util.concurrent.atomic.AtomicBoolean trafficUpdateQueued = new java.util.concurrent.atomic.AtomicBoolean();
  private boolean checkedStall;
  private ScheduledFuture<?> monitorTask, retryTask, engineRetryTask;
  // A new service instance must wait for the old one to release its local listeners.
@@ -136,41 +163,55 @@ public final class LinkService extends Service {
 
  private boolean recentTraffic() {
   long last = lastTrafficTime();
-  return last != 0 && SystemClock.elapsedRealtime() - last < 40_000;
+  return last != 0 && SystemClock.elapsedRealtime() - last < TRAFFIC_ACTIVE_MS;
+ }
+
+ private void queueTrafficUpdate() {
+  if (!screenInteractive || destroyed || halted || trafficUpdateQueued.get()
+          || !trafficUpdateQueued.compareAndSet(false, true)) return;
+  serial.schedule(() -> {
+   trafficUpdateQueued.set(false);
+   watchTraffic();
+  }, 2, TimeUnit.SECONDS);
  }
 
  private void watchTraffic() {
   if (monitorTask != null) monitorTask.cancel(false);
-  if (!isRunning() || destroyed || !getSystemService(PowerManager.class).isInteractive()) return;
-  monitorTask = serial.scheduleWithFixedDelay(() -> {
-   if (destroyed || !isRunning()) return;
-   XrayEngine current = xray;
-   if (current != null && getSystemService(PowerManager.class).isInteractive()) {
-    try {
-     long now = SystemClock.elapsedRealtime();
-     XrayEngine.Traffic traffic = current.traffic();
-     if (traffic.received > downlink) {
-      lastTraffic = now;
-      rememberTelegram();
-      awaitingReply = 0;
-      checkedStall = false;
-      failures = 0;
-      error = "";
-      if (retryTask != null) retryTask.cancel(false);
-     } else if (traffic.sent > uplink && awaitingReply == 0) {
-      awaitingReply = now;
-     }
-     downlink = traffic.received;
-     uplink = traffic.sent;
-     if (awaitingReply != 0 && now - awaitingReply >= 9000 && !checkedStall && canCheckRoute()
-             && (retryTask == null || retryTask.isDone())) {
-      checkedStall = true;
-      checkXray(current);
-     }
-    } catch (Exception unavailable) { }
+  monitorTask = null;
+  if (destroyed || halted || !isRunning() || !screenInteractive) return;
+  long now = SystemClock.elapsedRealtime();
+  long next = Long.MAX_VALUE;
+  XrayEngine current = xray;
+  if (current != null) {
+   observeTraffic(current);
+   if (awaitingReply != 0 && !checkedStall && canCheckRoute()
+           && (retryTask == null || retryTask.isDone())) {
+    long deadline = awaitingReply + STALL_MS;
+    if (deadline <= now) {
+     checkedStall = true;
+     checkXray(current);
+    } else next = deadline;
    }
-   refreshStage();
-  }, 0, 3, TimeUnit.SECONDS);
+  }
+  refreshStage();
+  if (stage == ConnectionStage.ACTIVE) next = Math.min(next, lastTrafficTime() + TRAFFIC_ACTIVE_MS);
+  if (next != Long.MAX_VALUE)
+   monitorTask = serial.schedule(this::watchTraffic, Math.max(1, next - now), TimeUnit.MILLISECONDS);
+ }
+
+ private boolean observeTraffic(XrayEngine engine) {
+  XrayEngine.Traffic traffic = engine.traffic();
+  if (awaitingReply != traffic.pendingSince) {
+   awaitingReply = traffic.pendingSince;
+   checkedStall = false;
+  }
+  if (traffic.receivedAt <= lastTraffic) return false;
+  lastTraffic = traffic.receivedAt;
+  rememberTelegram();
+  failures = 0;
+  error = "";
+  if (retryTask != null) retryTask.cancel(false);
+  return true;
  }
 
  private boolean canCheckRoute() {
@@ -262,9 +303,12 @@ public final class LinkService extends Service {
 
  private void checkXray(XrayEngine engine) {
   if (Endpoints.dataCenter(2) == null || !canCheckRoute() || checkingXray || engine != xray
-          || !engine.isRunning() || (recentTraffic() && awaitingReply == 0)) return;
+          || !engine.isRunning()) return;
+  if (observeTraffic(engine)) refreshStage();
+  if (recentTraffic() && awaitingReply == 0) return;
   checkingXray = true;
   long generation = networkGeneration;
+  long observedPending = awaitingReply;
   probes.execute(() -> {
    boolean healthy = engine.probeTelegram();
    serial.execute(() -> {
@@ -274,18 +318,8 @@ public final class LinkService extends Service {
      scheduleCheck(() -> checkXray(engine));
      return;
     }
-    try {
-     XrayEngine.Traffic traffic = engine.traffic();
-     if (traffic.received > downlink) {
-      downlink = traffic.received;
-      lastTraffic = SystemClock.elapsedRealtime();
-      rememberTelegram();
-      healthyXray();
-      return;
-     }
-    } catch (Exception unavailable) { }
-    if (healthy || (recentTraffic() && awaitingReply == 0)) {
-     healthyXray();
+    if (observeTraffic(engine) || healthy || (recentTraffic() && awaitingReply == 0)) {
+     healthyXray(engine, observedPending);
      return;
     }
     error = "Telegram не ответил по выбранному маршруту.";
@@ -296,12 +330,13 @@ public final class LinkService extends Service {
   });
  }
 
- private void healthyXray() {
+ private void healthyXray(XrayEngine engine, long observedPending) {
+  engine.clearPending(observedPending);
   failures = 0;
-  awaitingReply = 0;
   checkedStall = false;
   error = "";
   refreshStage();
+  watchTraffic();
  }
 
  private void rememberTelegram() {
@@ -349,6 +384,7 @@ public final class LinkService extends Service {
 
  private final BroadcastReceiver screenChanges = new BroadcastReceiver() {
   @Override public void onReceive(Context context, Intent intent) {
+   screenInteractive = Intent.ACTION_SCREEN_ON.equals(intent.getAction());
    if (!destroyed) serial.execute(LinkService.this::watchTraffic);
   }
  };
@@ -395,11 +431,7 @@ public final class LinkService extends Service {
     lastTraffic = 0;
     awaitingReply = 0;
     checkedStall = false;
-    if (current != null) try {
-     XrayEngine.Traffic traffic = current.traffic();
-     downlink = traffic.received;
-     uplink = traffic.sent;
-    } catch (Exception ignored) { }
+    if (current != null) current.resetTraffic();
     failures = 0;
     failedRoutes.clear();
     recoveryDelay = RECOVERY_MINUTES;
@@ -410,6 +442,7 @@ public final class LinkService extends Service {
    if (isRunning()) {
     if (direct || networkChanged) error = "";
     refreshStage();
+    watchTraffic();
     notifyState();
    }
   });
@@ -418,7 +451,7 @@ public final class LinkService extends Service {
   super.onCreate();live=this;
   getSystemService(NotificationManager.class).createNotificationChannel(new NotificationChannel("connection","Подключение",NotificationManager.IMPORTANCE_LOW));
   startForeground(1,notification("Запуск подключения"));lastNotification="Запуск подключения";
-  Prefs.secret(this);cm=getSystemService(ConnectivityManager.class);
+  cm=getSystemService(ConnectivityManager.class);
   Network initial = cm.getActiveNetwork();
   setNetwork(initial, initial == null ? null : cm.getNetworkCapabilities(initial));
   networkCallback=new ConnectivityManager.NetworkCallback(){
@@ -433,6 +466,7 @@ public final class LinkService extends Service {
    }
   };
   cm.registerDefaultNetworkCallback(networkCallback, main);
+  screenInteractive = getSystemService(PowerManager.class).isInteractive();
   IntentFilter screens = new IntentFilter(Intent.ACTION_SCREEN_ON);
   screens.addAction(Intent.ACTION_SCREEN_OFF);
   registerReceiver(screenChanges, screens);
@@ -577,6 +611,7 @@ public final class LinkService extends Service {
    if (!destroyed && !halted && standard == current) {
     rememberTelegram();
     refreshStage();
+    watchTraffic();
    }
   }));
   current.setRouteStateListener((ready, message, routeGeneration) -> {
@@ -649,8 +684,6 @@ public final class LinkService extends Service {
   if (retryTask != null) retryTask.cancel(false);
   if (engineRetryTask != null) engineRetryTask.cancel(false);
   lastTraffic = 0;
-  downlink = 0;
-  uplink = 0;
   awaitingReply = 0;
   checkedStall = false;
   TgWebEngine mtproto = standard;

@@ -17,7 +17,8 @@ public final class RawWebSocketTest {
         final InputStream input;
         int flushes;
 
-        MemorySocket(byte... input) { this.input = new ByteArrayInputStream(input); }
+        MemorySocket(byte... input) { this(new ByteArrayInputStream(input)); }
+        MemorySocket(InputStream input) { this.input = input; }
         @Override public InputStream getInputStream() { return input; }
         @Override public OutputStream getOutputStream() {
             return new OutputStream() {
@@ -37,8 +38,8 @@ public final class RawWebSocketTest {
         return bytes;
     }
 
-    private static byte[] readFrame(DataInputStream wire, int opcode, int length) throws Exception {
-        if (wire.readUnsignedByte() != (0x80 | opcode)) throw new AssertionError("FIN/opcode");
+    private static byte[] readFrame(DataInputStream wire, int flags, int length) throws Exception {
+        if (wire.readUnsignedByte() != flags) throw new AssertionError("FIN/opcode");
         int code = length < 126 ? length : length < 65536 ? 126 : 127;
         if (wire.readUnsignedByte() != (0x80 | code)) throw new AssertionError("mask/length");
         if (code == 126 && wire.readUnsignedShort() != length) throw new AssertionError("16-bit length");
@@ -61,7 +62,7 @@ public final class RawWebSocketTest {
         }
         DataInputStream frames = socket.frames();
         for (int size : sizes)
-            if (!Arrays.equals(readFrame(frames, 2, size), payload(size, size)))
+            if (!Arrays.equals(readFrame(frames, 0x82, size), payload(size, size)))
                 throw new AssertionError("payload at length " + size);
         if (frames.read() != -1 || socket.flushes != sizes.length) throw new AssertionError("send boundary");
     }
@@ -70,14 +71,14 @@ public final class RawWebSocketTest {
         MemorySocket socket = new MemorySocket((byte)0x89, (byte)3, (byte)1, (byte)2, (byte)3,
                 (byte)0x88, (byte)2, (byte)3, (byte)0xe8);
         RawWebSocket ws = new RawWebSocket(socket);
-        if (ws.recv() != null) throw new AssertionError("close");
+        if (ws.read(new byte[8]) != -1) throw new AssertionError("close");
         DataInputStream frames = socket.frames();
-        if (!Arrays.equals(readFrame(frames, 10, 3), new byte[]{1, 2, 3})) throw new AssertionError("pong");
-        if (!Arrays.equals(readFrame(frames, 8, 2), new byte[]{3, (byte)0xe8})) throw new AssertionError("close reply");
+        if (!Arrays.equals(readFrame(frames, 0x8a, 3), new byte[]{1, 2, 3})) throw new AssertionError("pong");
+        if (!Arrays.equals(readFrame(frames, 0x88, 2), new byte[]{3, (byte)0xe8})) throw new AssertionError("close reply");
         if (frames.read() != -1 || socket.flushes != 2) throw new AssertionError("control boundary");
     }
 
-    private static void verifyConcurrentBatches() throws Exception {
+    private static void verifyConcurrentSends() throws Exception {
         MemorySocket socket = new MemorySocket();
         RawWebSocket ws = new RawWebSocket(socket);
         CountDownLatch start = new CountDownLatch(1);
@@ -87,7 +88,9 @@ public final class RawWebSocketTest {
             int id = writer;
             tasks[id] = new FutureTask<Void>(() -> {
                 start.await();
-                ws.sendBatch(Arrays.asList(payload(length, id), new byte[]{(byte)id}));
+                byte[] message = payload(length, id);
+                message[0] = (byte) id;
+                ws.send(message);
                 return null;
             });
             new Thread(tasks[id]).start();
@@ -97,19 +100,21 @@ public final class RawWebSocketTest {
         DataInputStream frames = socket.frames();
         boolean[] seen = new boolean[tasks.length];
         for (int i = 0; i < tasks.length; i++) {
-            byte[] body = readFrame(frames, 2, length);
-            int id = readFrame(frames, 2, 1)[0] & 255;
-            if (id >= seen.length || seen[id] || !Arrays.equals(body, payload(length, id)))
-                throw new AssertionError("batch interleaved");
+            byte[] body = readFrame(frames, 0x82, length);
+            int id = body[0] & 255;
+            if (id >= seen.length || seen[id]) throw new AssertionError("Concurrent frame id");
+            byte[] expected = payload(length, id);
+            expected[0] = (byte) id;
+            if (!Arrays.equals(body, expected)) throw new AssertionError("Concurrent frame payload");
             seen[id] = true;
         }
-        if (frames.read() != -1 || socket.flushes != tasks.length) throw new AssertionError("batch boundary");
+        if (frames.read() != -1 || socket.flushes != tasks.length) throw new AssertionError("Send boundary");
     }
 
     private static void rejectInvalidFrame(byte... wire) throws Exception {
         RawWebSocket socket = new RawWebSocket(new MemorySocket(wire));
         try {
-            socket.recv();
+            socket.read(new byte[8]);
             throw new AssertionError("Malformed frame accepted");
         } catch (java.io.IOException expected) {
             if ("EOF".equals(expected.getMessage())) throw expected;
@@ -123,10 +128,10 @@ public final class RawWebSocketTest {
                 (byte) 0x89, (byte) 0, (byte) 0x80, (byte) 1, (byte) 31);
         RawWebSocket socket = new RawWebSocket(fragmented);
         try {
-            if (!Arrays.equals(socket.recv(), new byte[]{17, 31})) {
-                throw new AssertionError("Fragmented message was not reconstructed");
-            }
-            readFrame(fragmented.frames(), 10, 0);
+            byte[] piece = new byte[8];
+            if (socket.read(piece) != 1 || piece[0] != 17 || socket.read(piece) != 1 || piece[0] != 31)
+                throw new AssertionError("Incoming fragments");
+            readFrame(fragmented.frames(), 0x8a, 0);
         } finally {
             socket.abort();
         }
@@ -138,10 +143,50 @@ public final class RawWebSocketTest {
         rejectInvalidFrame((byte) 0x02, (byte) 0, (byte) 0x82, (byte) 0);
     }
 
+    private static void verifyOutgoingFragments() throws Exception {
+        MemorySocket socket = new MemorySocket((byte) 0x89, (byte) 1, (byte) 7, (byte) 0x82, (byte) 1, (byte) 42);
+        RawWebSocket ws = new RawWebSocket(socket);
+        byte[] bytes = {1, 2, 3, 4};
+        ws.writeFragment(bytes, 1, 2, false);
+        byte[] incoming = new byte[1];
+        if (ws.read(incoming) != 1 || incoming[0] != 42) throw new AssertionError("Incoming data");
+        ws.writeFragment(bytes, 3, 1, true);
+        ws.flush();
+        DataInputStream frames = socket.frames();
+        if (!Arrays.equals(readFrame(frames, 0x02, 2), new byte[]{2, 3})
+                || readFrame(frames, 0x8a, 1)[0] != 7
+                || readFrame(frames, 0x80, 1)[0] != 4
+                || frames.read() != -1) throw new AssertionError("Outgoing fragment sequence");
+    }
+
+    private static void verifyLargeReceive() throws Exception {
+        byte[] header = {(byte) 0x82, 127, 0, 0, 0, 0, 1, 0, 0, 0};
+        int length = 16 * 1024 * 1024;
+        InputStream input = new InputStream() {
+            private int at;
+            @Override public int read() {
+                if (at < header.length) return header[at++] & 255;
+                if (at >= header.length + length) return -1;
+                at++;
+                return 42;
+            }
+        };
+        RawWebSocket ws = new RawWebSocket(new MemorySocket(input));
+        byte[] chunk = new byte[16 * 1024];
+        for (int remaining = length; remaining > 0;) {
+            int count = ws.read(chunk);
+            if (count <= 0 || count > chunk.length || chunk[0] != 42 || chunk[count - 1] != 42)
+                throw new AssertionError("Large receive");
+            remaining -= count;
+        }
+    }
+
     public static void main(String[] args) throws Exception {
         verifyLengths();
         verifyControls();
         verifyInvalidInput();
-        verifyConcurrentBatches();
+        verifyConcurrentSends();
+        verifyOutgoingFragments();
+        verifyLargeReceive();
     }
 }

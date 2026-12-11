@@ -58,12 +58,36 @@ public final class NativeCryptoTest {
         }
     }
 
+    private static void verifyInPlace(byte[] clientKey, byte[] upstreamKey, byte[] iv) throws Exception {
+        byte[] data = new byte[NativeCrypto.BUFFER_BYTES];
+        byte[] plainOut = new byte[data.length];
+        Cipher client = reference(clientKey, iv);
+        Cipher upstream = reference(upstreamKey, iv);
+        try (NativeCrypto.Stream decrypt = new NativeCrypto.Stream(clientKey, iv);
+             NativeCrypto.Stream encrypt = new NativeCrypto.Stream(upstreamKey, iv)) {
+            for (int size : new int[]{1, 15, 16, 17, 64, 65, 256, 257, 1024, 1025, 4095, 4096, 4097, 8192, 8193, data.length, 23}) {
+                byte[] plain = new byte[size];
+                for (int i = 0; i < size; i++) plain[i] = (byte) (i - size);
+                Arrays.fill(data, (byte) 109);
+                Arrays.fill(plainOut, (byte) 110);
+                System.arraycopy(client.update(plain), 0, data, 0, size);
+                byte[] capture = (size & 1) == 1 ? plainOut : null;
+                NativeCrypto.transcodeBuffer(decrypt, encrypt, data, size, capture);
+                requireEqual(upstream.update(plain), Arrays.copyOf(data, size), "in-place encrypted");
+                if (capture != null) requireEqual(plain, Arrays.copyOf(capture, size), "in-place plaintext");
+                if (size < data.length && (data[size] != 109 || plainOut[size] != 110))
+                    throw new AssertionError("Bytes outside the active region changed");
+            }
+        }
+    }
+
     public static void main(String[] args) throws Exception {
         byte[] clientKey = new byte[32];
         byte[] upstreamKey = new byte[32];
         byte[] iv = new byte[16];
         Arrays.fill(upstreamKey, (byte) 17);
         verifyOppositeOrders(clientKey, iv);
+        verifyInPlace(clientKey, upstreamKey, iv);
         Cipher client = reference(clientKey, iv);
         Cipher upstream = reference(upstreamKey, iv);
         try (NativeCrypto.Stream decrypt = new NativeCrypto.Stream(clientKey, iv);

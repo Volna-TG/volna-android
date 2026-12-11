@@ -3,6 +3,8 @@ package app.volna;
 import java.util.Objects;
 
 public final class NativeCrypto {
+    static final int BUFFER_BYTES = 16 * 1024;
+
     static { System.loadLibrary("volna_core"); }
 
     private NativeCrypto() {}
@@ -14,21 +16,35 @@ public final class NativeCrypto {
     private static native void release(long handle);
     private static native byte[] transcodeNative(long decrypt, long encrypt, byte[] input);
     private static native byte[][] transcodePacketNative(long decrypt, long encrypt, byte[] input);
+    private static native boolean transcodeBufferNative(long decrypt, long encrypt, byte[] data, int length, byte[] plain);
     public static native int[] parseHandshake(byte[] raw, byte[] secret);
 
+    static void transcodeBuffer(Stream decrypt, Stream encrypt, byte[] data, int length, byte[] plain) {
+        if (length < 0 || length > data.length || length > BUFFER_BYTES
+                || (plain != null && (plain == data || length > plain.length)))
+            throw new IllegalArgumentException("Invalid transcode buffer");
+        withPair(decrypt, encrypt, data, length, plain, NativeCrypto::transcodeBuffer);
+    }
+
     public static byte[] transcode(Stream decrypt, Stream encrypt, byte[] input) {
-        return withPair(decrypt, encrypt, input, NativeCrypto::transcodeNative);
+        return withPair(decrypt, encrypt, input, input.length, null,
+                (dec, enc, data, length, plain) -> transcodeNative(dec, enc, data));
     }
 
     public static byte[][] transcodePacket(Stream decrypt, Stream encrypt, byte[] input) {
-        return withPair(decrypt, encrypt, input, NativeCrypto::transcodePacketNative);
+        return withPair(decrypt, encrypt, input, input.length, null,
+                (dec, enc, data, length, plain) -> transcodePacketNative(dec, enc, data));
+    }
+
+    private static Boolean transcodeBuffer(long decrypt, long encrypt, byte[] data, int length, byte[] plain) {
+        return transcodeBufferNative(decrypt, encrypt, data, length, plain) ? Boolean.TRUE : null;
     }
 
     private interface PairOperation<T> {
-        T apply(long decrypt, long encrypt, byte[] input);
+        T apply(long decrypt, long encrypt, byte[] input, int length, byte[] plain);
     }
 
-    private static <T> T withPair(Stream decrypt, Stream encrypt, byte[] input, PairOperation<T> operation) {
+    private static <T> T withPair(Stream decrypt, Stream encrypt, byte[] input, int length, byte[] plain, PairOperation<T> operation) {
         if (decrypt == encrypt) throw new IllegalStateException("Нужны два разных потока");
         // Both layers lock in creation-handle order, regardless of the direction of traffic.
         Stream first = decrypt.order < encrypt.order ? decrypt : encrypt;
@@ -40,7 +56,7 @@ public final class NativeCrypto {
                 long encryptHandle = encrypt.openHandle();
                 boolean complete = false;
                 try {
-                    T result = operation.apply(decryptHandle, encryptHandle, input);
+                    T result = operation.apply(decryptHandle, encryptHandle, input, length, plain);
                     if (result == null) throw new IllegalStateException("Не удалось обработать данные");
                     complete = true;
                     return result;

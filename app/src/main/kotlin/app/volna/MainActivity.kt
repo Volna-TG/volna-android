@@ -31,6 +31,7 @@ class MainActivity : Activity() {
     private lateinit var font: Typeface
     private var page = 0
     private var visible = false
+    private var handedOffToTelegram = false
     private var winterSnow: WinterSnow? = null
     private var openingTelegram = false
     private var telegramDeadline = 0L
@@ -94,7 +95,6 @@ class MainActivity : Activity() {
         notificationPromptHandled = state?.getBoolean("notification_prompt_handled") ?: false
         Prefs.get(this).edit().remove("vless_profile").remove("builtin_route").apply()
         java.io.File(noBackupFilesDir, "xray-runtime.json").delete()
-        Prefs.secret(this)
         screen = FrameLayout(this)
         setContentView(screen)
         applyPalette()
@@ -117,8 +117,7 @@ class MainActivity : Activity() {
         }
         resumeTelegramWait()
         syncCatalog(false)
-        if (!Prefs.get(this).getBoolean("support_shown", false)) showSupport()
-        else if (activeDialog == null) maybeRequestNotifications()
+        if (activeDialog == null) maybeRequestNotifications()
         if (!showDeferredUpdate() && openUpdateFromNotice) {
             showRequestedUpdate()
         } else if (activeDialog == null && !updateBusy) {
@@ -180,6 +179,26 @@ class MainActivity : Activity() {
         super.onConfigurationChanged(newConfig)
         applyPalette()
         refreshPage()
+    }
+
+    override fun onTrimMemory(level: Int) {
+        super.onTrimMemory(level)
+        if (level >= ComponentCallbacks2.TRIM_MEMORY_UI_HIDDEN) releaseHiddenScreen()
+    }
+
+    override fun onStop() {
+        super.onStop()
+        if (handedOffToTelegram) {
+            handedOffToTelegram = false
+            releaseHiddenScreen()
+        }
+    }
+
+    private fun releaseHiddenScreen() {
+        if (!visible && page == 0 &&
+            activeDialog == null && !isChangingConfigurations && !openingTelegram &&
+            !importingProfiles && !updateBusy && !pendingInstall && !readyToInstall &&
+            !catalogBusy && LinkService.live?.isRunning() == true) finish()
     }
 
     override fun onDestroy() {
@@ -251,7 +270,8 @@ class MainActivity : Activity() {
         layoutParams = lp(dp(size), dp(size))
         importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
     }
-    private fun motionEnabled() = Prefs.get(this).getBoolean("motion", true) && ValueAnimator.areAnimatorsEnabled()
+    private fun motionEnabled() = Prefs.get(this).getBoolean("motion", true) && ValueAnimator.areAnimatorsEnabled() &&
+                !getSystemService(android.os.PowerManager::class.java).isPowerSaveMode
     private fun respond(view: View, action: () -> Unit) {
         view.isClickable = true; view.isFocusable = true
         view.setOnClickListener {
@@ -452,6 +472,7 @@ class MainActivity : Activity() {
         add(telegramButton!!, text("Открыть Telegram", 15f, Color.WHITE, 600), lp(-2, -2).apply { leftMargin = dp(10) })
         respond(telegramButton!!) { openTelegram() }; add(content, telegramButton!!, lp(-1, dp(58)))
         space(content, 16)
+        add(content, modalButton("Как пользоваться Волной", run = ::openHelp))
         add(content, text("Telegram проекта", 13f, accent, 550).apply {
             gravity = Gravity.CENTER; setPadding(dp(10), dp(10), dp(10), dp(10))
             background = ripple(this@MainActivity.background, 12); respond(this) { openProjectTelegram() }
@@ -594,11 +615,10 @@ class MainActivity : Activity() {
     private fun chooseRoute() {
         val entries = Profiles.list(this)
         val active = Profiles.selected(this)
-        val imported = entries.filter { !it.managed() }
         choices(
             "Профили", entries.map { it.name }, entries.indexOfFirst { it.id == active?.id },
             primary = ModalAction("Добавить профиль", ::importProfiles),
-            secondary = if (imported.isEmpty()) null else ModalAction("Управление профилями") { manageProfiles(imported) }
+            secondary = ModalAction("Управление профилями", ::manageProfiles)
         ) { index ->
             if (entries[index].id != active?.id || runningProfileDiffers(entries[index])) {
                 if (!selectCurrentProfile(entries[index].id)) return@choices
@@ -629,7 +649,8 @@ class MainActivity : Activity() {
             return
         }
         choices("Быстрое подключение", profiles.map { it.name },
-            primary = ModalAction("Добавить профиль", ::importProfiles)) { index ->
+            primary = ModalAction("Добавить профиль", ::importProfiles),
+            secondary = ModalAction("Управление профилями", ::manageProfiles)) { index ->
             val profile = profiles[index]
             val restart = runningProfileDiffers(profile) || LinkService.live?.isBackupActive() == true
             if (!selectCurrentProfile(profile.id)) return@choices
@@ -638,7 +659,13 @@ class MainActivity : Activity() {
         }
     }
 
-    private fun manageProfiles(entries: List<Profiles.Entry>) {
+    private fun manageProfiles() {
+        val entries = Profiles.list(this).filter { !it.managed() }
+        if (entries.isEmpty()) {
+            modal("Управление профилями", "Добавленные вручную профили и подписки появятся здесь.",
+                primary = ModalAction("Добавить профиль", ::importProfiles))
+            return
+        }
         choices("Управление профилями", entries.map { it.name }, secondary = ModalAction("Назад", ::chooseRoute)) { index ->
             val entry = entries[index]
             val subscribed = entry.source.isNotEmpty()
@@ -647,7 +674,7 @@ class MainActivity : Activity() {
             if (Profiles.canRollback(this, entry.source)) actions.add("Вернуть предыдущие профили")
             val delete = if (subscribed) "Удалить подписку" else "Удалить профиль"
             actions.add(delete)
-            choices(entry.name, actions, secondary = ModalAction("Назад") { manageProfiles(entries) }) { index ->
+            choices(entry.name, actions, secondary = ModalAction("Назад") { manageProfiles() }) { index ->
                 when (actions[index]) {
                     "Обновить подписку" -> loadProfiles(entry.source)
                     "Вернуть предыдущие профили" -> confirmRollback(entry.source)
@@ -666,7 +693,7 @@ class MainActivity : Activity() {
                                 }
                             }
                         },
-                        secondary = ModalAction("Отмена") { manageProfiles(entries) }
+                        secondary = ModalAction("Отмена") { manageProfiles() }
                     )
                 }
             }
@@ -734,7 +761,16 @@ class MainActivity : Activity() {
         }
         modal(
             "Импорт профилей", "Вставьте HTTPS-ссылку подписки или ссылки VLESS или Hysteria 2.",
-            primary = ModalAction("Импортировать") { loadProfiles(field.text.toString()) },
+            primary = ModalAction("Импортировать") { loadProfiles(field.text.toString()) }.apply {
+                validate = {
+                    val filled = field.text.isNotBlank()
+                    if (!filled) {
+                        field.requestFocus()
+                        field.error = "Вставьте ссылку на профиль или HTTPS-подписку"
+                    }
+                    filled
+                }
+            },
             secondary = ModalAction("Отмена", ::chooseRoute)
         ) { body, _ ->
             space(body, 14)
@@ -1145,11 +1181,10 @@ class MainActivity : Activity() {
     private fun settingsPage() {
         add(content, text("Настройки", 30f, ink, 650)); space(content, 4)
 
+        add(content, modalButton("Как пользоваться Волной", run = ::openHelp))
         val appearance = section("Внешний вид")
         settingRow(appearance, R.drawable.ic_sun_moon, "Тема", when (Prefs.get(this).getString("appearance", "system")) { "light" -> "Светлая"; "dark" -> "Тёмная"; else -> "Как на устройстве" }) { chooseTheme() }
         divider(appearance); toggle(appearance, R.drawable.ic_sliders_horizontal, "Анимации", "Переходы и отклики интерфейса", "motion", true)
-        divider(appearance)
-        settingRow(appearance, R.drawable.ic_refresh_cw, "Анимация волны", action = ::openWave)
         divider(appearance)
         val winterPrefs = Prefs.get(this)
         val winterMode = when {
@@ -1176,6 +1211,11 @@ class MainActivity : Activity() {
         divider(connection); settingRow(connection, R.drawable.ic_link, "Порт прокси",
             if (port == 0) "Выберется при запуске" else port.toString(), ::chooseLocalPort)
         divider(connection); settingRow(connection, R.drawable.ic_power, "Мои профили", "Быстрое подключение") { quickConnectProfiles() }
+        divider(connection); settingRow(connection, R.drawable.ic_sliders_horizontal, "Управление профилями",
+            "Удалить профиль или обновить подписку", ::manageProfiles)
+        divider(connection); settingRow(connection, R.drawable.ic_shield_check, "Пароль прокси", "Свой для каждой установки") {
+            showPassword()
+        }
         divider(connection); settingRow(connection, R.drawable.ic_link, "Скопировать ссылку Telegram") {
             try { getSystemService(ClipboardManager::class.java).setPrimaryClip(ClipData.newPlainText("Волна", Prefs.link(this)).apply {
                 description.extras = android.os.PersistableBundle().apply { putBoolean("android.content.extra.IS_SENSITIVE", true) }
@@ -1185,9 +1225,7 @@ class MainActivity : Activity() {
         toggle(battery, R.drawable.ic_smartphone, "Запуск при открытии", "Включать соединение вместе с приложением", "open_start", false)
         divider(battery); toggle(battery, R.drawable.ic_refresh_cw, "После перезагрузки", "Восстанавливать включённое соединение", "boot", false)
         divider(battery); toggle(battery, R.drawable.ic_shield_check, "Напрямую через VPN", "Использовать VPN телефона вместо профиля", "sleep_vpn", false)
-        divider(battery); settingRow(battery, R.drawable.ic_battery, "Расход батареи", "Разрешить фоновую работу") {
-            try { startActivity(Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS)) } catch (_: Exception) { toast("Настройки недоступны") }
-        }
+        divider(battery); settingRow(battery, R.drawable.ic_battery, "Расход батареи", "Разрешить фоновую работу", ::showBatterySettings)
         val updates = section("Обновления")
         settingRow(updates, R.drawable.ic_link, "Адрес сайта", java.net.URI.create(Updates.site(this)).host ?: "Не задан", ::chooseWebsite)
         divider(updates)
@@ -1207,6 +1245,104 @@ class MainActivity : Activity() {
         divider(support); settingRow(support, R.drawable.ic_send, "Telegram проекта", "@TgUnlock2026") { openProjectTelegram() }
         space(content, 24); add(content, text("Волна ${Updates.version(this)}", 13f, muted, 550).apply { gravity = Gravity.CENTER })
     }
+    private fun showPassword() {
+        modal("Пароль SOCKS5",
+            "Пароль свой у каждой установки. Смена профиля, порта и обновление приложения его сохраняют. После очистки данных или переустановки создаётся новый пароль.",
+            primary = ModalAction("Сменить пароль") {
+                modal("Сменить пароль прокси?",
+                    "Старая ссылка и текущие подключения перестанут работать. Профили сохранятся. После смены нажмите «Открыть Telegram» и подтвердите новую ссылку.",
+                    primary = ModalAction("Создать новый пароль") {
+                        LinkService.rotatePassword(applicationContext) { saved ->
+                            if (!isDestroyed && !isFinishing) {
+                                if (saved) modal("Пароль изменён", "Подтвердите новый прокси в Telegram.",
+                                    primary = ModalAction("Открыть Telegram", ::openTelegram))
+                                else toast("Не удалось сохранить новый пароль")
+                            }
+                        }
+                    }, secondary = ModalAction("Отмена", ::showPassword))
+            })
+    }
+
+    private fun showBatterySettings() {
+        val samsung = Build.MANUFACTURER.equals("samsung", true)
+        val xiaomi = listOf("xiaomi", "redmi", "poco").any {
+            it.equals(Build.MANUFACTURER, true) || it.equals(Build.BRAND, true)
+        }
+        val hint = when {
+            samsung -> "Если связь пропадает ночью, добавьте «Волну» в список приложений, которые никогда не переводятся в спящий режим. В One UI он находится в настройках батареи → Ограничения в фоновом режиме. Если открылась карточка «Волны», выберите Батарея → Без ограничений."
+            xiaomi -> "Если связь пропадает, откройте в карточке «Волны» Батарея → Контроль активности → Без ограничений. Названия зависят от версии MIUI или HyperOS."
+            else -> "Если связь пропадает в фоне, откройте в карточке «Волны» раздел батареи и разрешите фоновую работу. Если открылся список оптимизации, выберите «Все приложения» → «Волна» → «Не оптимизировать»."
+        }
+        modal("Работа в фоне", "$hint Если сообщения приходят вовремя, оставьте текущий режим.",
+            primary = ModalAction("Открыть настройки") {
+                val targets = mutableListOf<Intent>()
+                if (samsung) targets.add(Intent("com.samsung.android.sm.ACTION_OPEN_CHECKABLE_LISTACTIVITY")
+                    .setPackage("com.samsung.android.lool").putExtra("activity_type", 2))
+                targets.add(Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.parse("package:$packageName")))
+                targets.add(Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS))
+                for (target in targets) {
+                    try {
+                        startActivity(target)
+                        return@ModalAction
+                    } catch (_: ActivityNotFoundException) {
+                    } catch (_: SecurityException) {
+                    }
+                }
+                toast("Удерживайте значок «Волны» → О приложении → Батарея")
+            })
+    }
+
+    private fun openHelp() {
+        val topics = listOf("Подключить Telegram", "Добавить профиль", "Связь ночью и разрешения",
+            "Сменить пароль прокси", "Установить обновление", "Как работает резерв")
+        choices("Как пользоваться Волной", topics, null) { topic ->
+            when (topic) {
+                0 -> showLesson(false, 0)
+                1 -> showLesson(true, 0)
+                2 -> modal(topics[topic], "Когда Telegram закрыт, прокси продолжает работать. Если Android отзывает разрешения, откройте карточку «Волны» и проверьте пункт «Приостанавливать работу, если не используется». Уведомления о сообщениях включаются отдельно в самом Telegram.",
+                    ModalAction("Настройки батареи", ::showBatterySettings), ModalAction("К темам", ::openHelp))
+                3 -> showPassword()
+                4 -> modal(topics[topic], "В настройках нажмите «Проверить обновления». Для установки через «Волну» Android может попросить разрешение «Установка неизвестных приложений». Разрешите для «Волны», вернитесь и подтвердите установку. Для обычной работы прокси это разрешение не требуется.",
+                    ModalAction("Проверить обновления") { checkUpdates(true) }, ModalAction("К темам", ::openHelp))
+                5 -> modal(topics[topic], "Выберите запасной профиль в настройках. После двух сбоев Волна попробует резерв. Через 5 минут она проверит основной маршрут. При повторных неудачах интервал вырастет до 20 минут.",
+                    ModalAction("Выбрать запасной профиль", ::chooseBackup), ModalAction("К темам", ::openHelp))
+            }
+        }
+    }
+
+    private data class Step(val screen: String, val detail: String, val target: String, val hint: String,
+        val preview: GuidePreview.Style = GuidePreview.Style.ACTION)
+
+    private fun showLesson(importing: Boolean, index: Int) {
+        val steps = if (importing) listOf(
+            Step("Волна", "Подключение", "Профиль", "На главном экране откройте карточку выбранного профиля."),
+            Step("Волна · Профили", "Список профилей", "Добавить профиль", "Откройте поле для ссылки."),
+            Step("Волна · Импорт профилей", "https://example.org/sub", "Импортировать", "Вставьте свою HTTPS-подписку или ключ VLESS / Hysteria 2. Здесь показан пример.")
+        ) else listOf(
+            Step("Волна", "Профиль выбран", "Подключиться", "Нажмите кнопку питания на главном экране.", GuidePreview.Style.POWER),
+            Step("Волна", "Прокси запущен", "Открыть Telegram", "Эта кнопка передаст адрес и пароль в Telegram."),
+            Step("Telegram · Прокси SOCKS5", "Сервер   127.0.0.1", "Подключить прокси", "Подтвердите подключение в Telegram. Если прокси уже добавлен, этот шаг можно пропустить."),
+            Step("Telegram · Пример личного чата", "Привет!", "➤  Отправить", "В этом примере нажмите стрелку отправки.", GuidePreview.Style.COMPOSE),
+            Step("Telegram · Пример личного чата", "Привет!   ✓", "Показать прочтение", "Одна галочка означает, что сообщение дошло до облака Telegram.", GuidePreview.Style.MESSAGE),
+            Step("Telegram · Пример личного чата", "Привет!   ✓✓", "Завершить", "Две галочки означают, что собеседник открыл переписку и прочитал сообщение.", GuidePreview.Style.MESSAGE)
+        )
+        val step = steps[index]
+        val next = {
+            if (index < steps.lastIndex) showLesson(importing, index + 1)
+            else modal("Урок пройден", primary = if (importing) ModalAction("Добавить свой профиль", ::importProfiles)
+                else ModalAction("Открыть Telegram", ::openTelegram), secondary = ModalAction("К темам", ::openHelp))
+            Unit
+        }
+        modal("Шаг ${index + 1} из ${steps.size}", step.hint,
+            secondary = ModalAction(if (index == 0) "К темам" else "Назад") {
+                if (index == 0) openHelp() else showLesson(importing, index - 1)
+            }) { body, _ ->
+            space(body, 12)
+            add(body, GuidePreview(this, step.screen, step.detail, step.target, step.preview, color("#285CE8"), ink, tint,
+                ::motionEnabled, importing && index == 2 || !importing && index == 3, next))
+        }
+    }
+
     private fun chooseTheme() {
         val values = listOf("system", "light", "dark")
         val prefs = Prefs.get(this)
@@ -1230,31 +1366,6 @@ class MainActivity : Activity() {
         try { startActivity(Intent(Intent.ACTION_VIEW, Uri.parse("https://t.me/TgUnlock2026"))) }
         catch (_: ActivityNotFoundException) { toast("Не удалось открыть Telegram проекта") }
     }
-    private fun showSupport() {
-        if (activeDialog != null || isFinishing) return
-        modal(
-            "Поддержка Волны",
-            "Если приложение помогает оставаться на связи, можно поддержать его развитие.",
-            primary = ModalAction("Закрыть") {},
-            onDismiss = ::maybeRequestNotifications
-        ) { body, _ ->
-            space(body, 16)
-            val card = column().apply {
-                setPadding(dp(14), dp(12), dp(14), dp(12))
-                background = shape(this@MainActivity.background, 14, line)
-            }
-            add(card, text("Карта ВТБ", 12f, muted, 500))
-            space(card, 6)
-            add(card, text("2200 2460 2273 3045", 19f, ink, 600).apply { setTextIsSelectable(true) })
-            add(body, card)
-            space(body, 10)
-            add(body, modalButton("Скопировать номер карты", run = ::copyDonationCard))
-            space(body, 6)
-            add(body, modalButton("Telegram проекта", run = ::openProjectTelegram))
-        }
-        Prefs.get(this).edit().putBoolean("support_shown", true).apply()
-    }
-
     private fun updateConnection() {
         if (page != 0 || stateText == null) return
         val service = LinkService.live
@@ -1367,6 +1478,7 @@ class MainActivity : Activity() {
         for (client in listOf("org.telegram.messenger", "org.telegram.messenger.web", "org.thunderdog.challegram")) {
             try {
                 startActivity(Intent(Intent.ACTION_VIEW, uri).setPackage(client))
+                handedOffToTelegram = true
                 return
             } catch (_: ActivityNotFoundException) {
                 continue

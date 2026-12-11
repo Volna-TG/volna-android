@@ -71,7 +71,8 @@ class WaveEasterEggActivity : Activity() {
     }
 
     private fun motionEnabled() =
-        Prefs.get(this).getBoolean("motion", true) && ValueAnimator.areAnimatorsEnabled()
+        Prefs.get(this).getBoolean("motion", true) && ValueAnimator.areAnimatorsEnabled() &&
+                !getSystemService(android.os.PowerManager::class.java).isPowerSaveMode
 
     @Suppress("DEPRECATION")
     private fun hideSystemBars() {

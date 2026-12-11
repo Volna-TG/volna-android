@@ -17,8 +17,8 @@ final class XrayEngine {
  private volatile boolean ready;
  private File gateway;
  private final java.util.UUID gatewayId = java.util.UUID.randomUUID();
- static final String METRICS_HOST = "volna-stats.invalid";
- private File binary, control, metrics, health;
+ private File binary, control, health;
+ private long lastReceived, pendingSince;
  private boolean direct;
 
 
@@ -27,7 +27,7 @@ final class XrayEngine {
   return ready && current != null && current.isAlive();
  }
 
- void forward(Socket client, byte[] password, Runnable onAuthenticated) throws IOException {
+ void forward(Socket client, byte[] password, Runnable onAuthenticated, Runnable onTraffic) throws IOException {
   client.setSoTimeout(5000);
   SocksRequest request = SocksRequest.authenticate(client, password);
   if (request == null) return;
@@ -53,7 +53,8 @@ final class XrayEngine {
      return super.read(buffer, offset, length);
     }
    };
-   LocalProxy.forward(client, incoming, tunnel.getOutputStream(), tunnel::shutdownOutput, tunnel);
+   LocalProxy.forward(client, incoming, tunnel.getOutputStream(), tunnel::shutdownOutput, tunnel,
+           () -> { if (sent()) onTraffic.run(); }, () -> { if (received()) onTraffic.run(); });
   }
  }
 
@@ -67,7 +68,6 @@ final class XrayEngine {
   String scope = "x" + android.os.Process.myPid() + "-" + NEXT_INSTANCE.incrementAndGet();
   gateway = new File(context.getNoBackupFilesDir(), scope + "-s.sock");
   control = new File(context.getNoBackupFilesDir(), scope + "-r.sock");
-  metrics = new File(context.getNoBackupFilesDir(), scope + "-m.sock");
   health = new File(context.getNoBackupFilesDir(), scope + "-h.sock");
   direct = useVpn;
   ProcessBuilder builder=new ProcessBuilder(binary.getAbsolutePath(),"run","-format","json","-config","stdin:");
@@ -76,7 +76,7 @@ final class XrayEngine {
   builder.redirectOutput(ProcessBuilder.Redirect.to(new File("/dev/null")));
   try {
    if (cancelled.getAsBoolean()) throw new InterruptedIOException();
-   byte[] settings = VlessProfile.config(gateway.getAbsolutePath(),gatewayId.toString(),outbound,control.getAbsolutePath(),metrics.getAbsolutePath(),health.getAbsolutePath(),useVpn).toString().getBytes(StandardCharsets.UTF_8);
+   byte[] settings = VlessProfile.config(gateway.getAbsolutePath(),gatewayId.toString(),outbound,control.getAbsolutePath(),health.getAbsolutePath(),useVpn).toString().getBytes(StandardCharsets.UTF_8);
    Process child;
    try {
     child = builder.start();
@@ -88,6 +88,7 @@ final class XrayEngine {
     Arrays.fill(settings, (byte) 0);
    }
    long deadline = SystemClock.elapsedRealtime() + 6000;
+   int startupDelay = 8;
    while (!cancelled.getAsBoolean()) {
     if (!child.isAlive()) throw new IOException("Xray завершился при запуске (код " + child.exitValue() + "). Проверьте совместимость ключа и ядра");
     if (listenersReady() && child.isAlive() && !cancelled.getAsBoolean()) {
@@ -105,7 +106,8 @@ final class XrayEngine {
      return;
     }
     if (SystemClock.elapsedRealtime() >= deadline) break;
-    Thread.sleep(100);
+    Thread.sleep(startupDelay);
+    startupDelay = Math.min(100, startupDelay * 2);
    }
    throw new IOException("Локальный SOCKS5 не запустился");
   } catch (Exception failure) {
@@ -134,39 +136,38 @@ final class XrayEngine {
    if (command.isAlive()) command.destroyForcibly();
   }
  }
- static final class Traffic {
-  final long sent, received;
-  Traffic(long sent, long received) { this.sent = sent; this.received = received; }
+ private synchronized boolean sent() {
+  if (pendingSince != 0) return false;
+  pendingSince = SystemClock.elapsedRealtime();
+  return true;
  }
 
- Traffic traffic() throws Exception {
-  try (LocalSocket socket = openInternal(metrics, 650)) {
-   socket.getOutputStream().write(("GET /debug/vars HTTP/1.0\r\nHost: " + METRICS_HOST + "\r\nConnection: close\r\n\r\n").getBytes(StandardCharsets.US_ASCII));
-   ByteArrayOutputStream response = new ByteArrayOutputStream();
-   byte[] buffer = new byte[4096];
-   for (int size; (size = socket.getInputStream().read(buffer)) != -1;) {
-    if (response.size() + size > 65_536) throw new IOException();
-    response.write(buffer, 0, size);
-    String http = response.toString("UTF-8");
-    int body = http.indexOf("\r\n\r\n");
-    if (body < 0) continue;
-    if (!http.startsWith("HTTP/1.0 200 ")) throw new IOException();
-    String payload = http.substring(body + 4).trim();
-    if (!payload.endsWith("}")) continue;
-    JSONObject root;
-    try { root = new JSONObject(payload); }
-    catch (org.json.JSONException incomplete) { continue; }
-    JSONObject counters = root.getJSONObject("stats").getJSONObject("outbound");
-    return new Traffic(count(counters, "profile", "uplink") + count(counters, "vpn", "uplink"),
-            count(counters, "profile", "downlink") + count(counters, "vpn", "downlink"));
-   }
-   throw new IOException();
+ private synchronized boolean received() {
+  long now = SystemClock.elapsedRealtime();
+  boolean report = pendingSince != 0 || lastReceived == 0 || now - lastReceived >= 40_000;
+  pendingSince = 0;
+  lastReceived = now;
+  return report;
+ }
+
+ static final class Traffic {
+  final long receivedAt, pendingSince;
+  Traffic(long receivedAt, long pendingSince) {
+   this.receivedAt = receivedAt;
+   this.pendingSince = pendingSince;
   }
  }
 
- private static long count(JSONObject counters, String tag, String direction) {
-  JSONObject outbound = counters.optJSONObject(tag);
-  return outbound == null ? 0 : outbound.optLong(direction, 0);
+ synchronized Traffic traffic() {
+  return new Traffic(lastReceived, pendingSince);
+ }
+
+ synchronized void clearPending(long observed) {
+  if (pendingSince == observed) pendingSince = 0;
+ }
+
+ synchronized void resetTraffic() {
+  lastReceived = pendingSince = 0;
  }
 
  boolean probeTelegram() {
@@ -210,7 +211,7 @@ final class XrayEngine {
    child.destroyForcibly();
    Thread.currentThread().interrupt();
   } finally {
-   for (File socket : new File[]{gateway, control, metrics, health}) {
+   for (File socket : new File[]{gateway, control, health}) {
     if (socket != null) socket.delete();
    }
   }

@@ -7,7 +7,6 @@ import java.net.InetSocketAddress;
 import java.net.Socket;
 import java.security.SecureRandom;
 import java.util.Arrays;
-import java.util.List;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutorService;
@@ -19,7 +18,7 @@ import java.util.concurrent.atomic.AtomicReference;
 
 public final class TgWebEngine {
     private static final int HANDSHAKE_LEN = 64;
-    private static final int READ_BUFFER = 64 * 1024;
+    private static final int READ_BUFFER = NativeCrypto.BUFFER_BYTES;
     private static final byte[] ZERO_64 = new byte[64];
     private static final SecureRandom RNG = new SecureRandom();
 
@@ -138,15 +137,17 @@ public final class TgWebEngine {
     private void recordTraffic(long generation) {
         synchronized (routeLock) {
             if (!running || generation != routeGeneration) return;
-            boolean first = lastTraffic == 0;
-            lastTraffic = android.os.SystemClock.elapsedRealtime();
-            if (first && firstTrafficListener != null) firstTrafficListener.run();
+            long now = android.os.SystemClock.elapsedRealtime();
+            boolean becameActive = lastTraffic == 0 || now - lastTraffic >= 40_000;
+            lastTraffic = now;
+            if (becameActive && firstTrafficListener != null) firstTrafficListener.run();
         }
     }
 
     private void markRouteReady(long generation) {
         synchronized (routeLock) {
             if (!running || generation != routeGeneration) return;
+            if (routeReady) return;
             routeReady = true;
             OnRouteState listener = routeStateListener;
             if (listener != null) listener.onRouteState(true, "", generation);
@@ -262,11 +263,11 @@ public final class TgWebEngine {
                     ws.send(init);
                     ws.send(crypt(up, probe.request()));
                     TelegramProbe.Reply response = probe.reply();
+                    byte[] packet = new byte[response.remaining(Integer.MAX_VALUE)];
                     while (!response.complete()) {
-                        byte[] packet = ws.recv();
-                        if (packet == null) return false;
-                        int take = response.remaining(packet.length);
-                        if (take == 0) continue;
+                        int received = ws.read(packet);
+                        if (received < 0) return false;
+                        int take = response.remaining(received);
                         byte[] decoded = crypt(down, take == packet.length ? packet : Arrays.copyOf(packet, take));
                         response.append(decoded, decoded.length);
                     }
@@ -292,6 +293,8 @@ public final class TgWebEngine {
 
         Thread up = new Thread(() -> {
             byte[] buf = new byte[READ_BUFFER];
+            byte[] plain = null;
+            TgWebMsgSplitter.Sink send = ws::writeFragment;
             try {
                 while (!done.get()) {
                     int n;
@@ -305,19 +308,27 @@ public final class TgWebEngine {
                         clientEnded.set(true);
                         break;
                     }
-                    byte[] encryptedClient = n == buf.length ? buf : Arrays.copyOf(buf, n);
-                    byte[][] packet=NativeCrypto.transcodePacket(crypto.clientDecrypt,crypto.telegramEncrypt,encryptedClient);
-                    List<byte[]> messages=splitter.split(packet[1],packet[0]);
-                    if (!messages.isEmpty()) ws.sendBatch(messages);
+                    byte[] capture = null;
+                    if (splitter.needsPlaintext(n)) {
+                        if (plain == null || plain.length < n) {
+                            if (plain != null) Arrays.fill(plain, (byte) 0);
+                            plain = new byte[Math.max(256, Integer.highestOneBit(n - 1) << 1)];
+                        }
+                        capture = plain;
+                    }
+                    NativeCrypto.transcodeBuffer(crypto.clientDecrypt, crypto.telegramEncrypt, buf, n, capture);
+                    splitter.split(buf, capture, n, send);
+                    ws.flush();
                 }
                 if (clientEnded.get() && !done.get()) {
-                    List<byte[]> tail = splitter.flush();
-                    if (!tail.isEmpty()) ws.sendBatch(tail);
+                    splitter.finish(send);
+                    ws.flush();
                 }
             } catch (Exception e) {
                 if (!clientEnded.get())
                     wsFailure.compareAndSet(null, "WebSocket send failed: " + safeMessage(e));
             } finally {
+                if (plain != null) Arrays.fill(plain, (byte) 0);
                 done.set(true);
                 ws.abort();
             }
@@ -325,20 +336,16 @@ public final class TgWebEngine {
 
         Runnable download = () -> {
             try {
+                byte[] buffer = new byte[READ_BUFFER];
                 while (!done.get()) {
-                    byte[] payload = ws.recv();
-                    if (payload == null) {
+                    int length = ws.read(buffer);
+                    if (length < 0) {
                         if (!clientEnded.get())
                             wsFailure.compareAndSet(null, "WebSocket closed");
                         break;
                     }
-                    if (payload.length == 0) continue;
-                    for (int offset = 0; offset < payload.length; offset += READ_BUFFER) {
-                        int end = Math.min(payload.length, offset + READ_BUFFER);
-                        byte[] chunk = offset == 0 && end == payload.length ? payload : Arrays.copyOfRange(payload, offset, end);
-                        out.write(NativeCrypto.transcode(crypto.telegramDecrypt, crypto.clientEncrypt, chunk));
-                    }
-                    out.flush();
+                    NativeCrypto.transcodeBuffer(crypto.telegramDecrypt, crypto.clientEncrypt, buffer, length, null);
+                    out.write(buffer, 0, length);
                     recordTraffic(generation);
                 }
             } catch (Exception e) {
