@@ -39,6 +39,20 @@ public class RawWebSocket {
         this.out = new java.io.BufferedOutputStream(socket.getOutputStream(), 16384);
     }
 
+    private long readDeadline;
+
+    void setReadDeadline(int millis) throws IOException {
+        readDeadline = System.nanoTime() + java.util.concurrent.TimeUnit.MILLISECONDS.toNanos(millis);
+        socket.setSoTimeout(millis);
+    }
+
+    private void enforceReadDeadline() throws IOException {
+        if (readDeadline == 0) return;
+        long remaining = readDeadline - System.nanoTime();
+        if (remaining <= 0) throw new java.net.SocketTimeoutException("WebSocket read deadline");
+        socket.setSoTimeout((int) Math.max(1, java.util.concurrent.TimeUnit.NANOSECONDS.toMillis(remaining)));
+    }
+
     static RawWebSocket cloudflare80(String host, int timeout) throws Exception {
         Socket raw = new Socket();
         try {
@@ -228,6 +242,7 @@ public class RawWebSocket {
     private void closeQuiet() { try { socket.close(); } catch (Exception ignored) {} }
 
     private Frame readFrame() throws IOException {
+        enforceReadDeadline();
         byte[] h = readExactly(2);
         boolean fin = (h[0] & 0x80) != 0;
         int opcode = h[0] & 0x0F;
@@ -256,7 +271,7 @@ public class RawWebSocket {
         int off = 0;
         while (off < n) {
             int r;
-            try { r = in.read(buf, off, n - off); }
+            try { enforceReadDeadline(); r = in.read(buf, off, n - off); }
             catch(java.net.SocketTimeoutException e) { if(off>0)throw new IOException("Incomplete WebSocket frame",e);throw e; }
             if (r == -1) throw new IOException("EOF");
             off += r;

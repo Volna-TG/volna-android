@@ -1,12 +1,14 @@
 <p align="center"><img src="docs/assets/wave.svg" width="100%" alt="Volna — a local proxy for Telegram on Android"></p>
-<p align="center"><img src="docs/assets/version.svg" alt="2.7.7"> <img src="docs/assets/platform.svg" alt="Android 8+"> <img src="docs/assets/license.svg" alt="MIT"> <img src="docs/assets/build.svg" alt="Gradle"></p>
+<p align="center"><img src="docs/assets/version.svg" alt="2.7.8"> <img src="docs/assets/platform.svg" alt="Android 8+"> <img src="docs/assets/license.svg" alt="MIT"> <img src="docs/assets/build.svg" alt="Gradle"></p>
+
+If you are using 2.7.7, install this APK manually once. The new Volna app installs alongside the old one and receives future releases through Check for updates.
 <p align="center"><a href="../../releases/latest">Download APK</a> · <a href="README.md">Русский</a> · <a href="https://t.me/TgUnlock2026">Project channel</a></p>
 
-Volna runs a proxy on your phone. Choose a route, tap **Connect**, then **Open Telegram** and accept the proxy in Telegram. When switching between Standard and an imported profile, open Telegram from Volna again to select the matching proxy type. Android 8 or later, ARM64, ARMv7, or x86_64.
+Volna runs a proxy on your phone. Choose a route, tap **Connect**, then **Open Telegram** and accept the proxy in Telegram. Standard and imported profiles share an authenticated SOCKS5 address. Confirm it once if Telegram still uses the previous MTProto entry, or if you change the local port. Android 8 or later, ARM64, ARMv7, or x86_64.
 
 | Route | Transport |
 | --- | --- |
-| Standard | Local MTProto → WebSocket through Cloudflare on port 80. Telegram's MTProto encryption remains active. This hop has no additional TLS layer. |
+| Standard | Local SOCKS5 → MTProto over WebSocket through Cloudflare on port 80. Telegram's MTProto encryption remains active. This hop has no additional TLS layer. |
 | Profiles | Authenticated local SOCKS5 → Xray. VLESS Reality supports TCP, XHTTP and gRPC. Hysteria 2 uses QUIC. |
 | Direct over VPN | When enabled, new connections use the VPN assigned to Volna. The local listener keeps its address. Existing streams keep their original route while it is reachable. |
 
@@ -20,9 +22,10 @@ App updates use a patch if one matches the installed APK. Otherwise, the app dow
 
 ### Home screen widget and fallback
 
+The fallback stays online while Volna tests the primary route. The first check is scheduled after five minutes, with later checks spaced up to twenty minutes apart. Volna switches back after Telegram replies on the primary route. Enable **Cycle through profiles** to try other saved profiles if the configured fallback fails. A manual port change is available in **Settings → Proxy port**.
+
 Add the Volna widget from the Android launcher. Tap the wave to start or stop the proxy. Widen the widget to see the active profile and open Telegram. The traffic status appears after the proxy receives data.
 
-Choose a fallback profile in Settings. Volna switches to it for the current session after two failed attempts. If the switch changes the proxy type, open Telegram from Volna and accept the new proxy.
 
 Restore the previous catalog in Updates or restore a subscription from its profile management menu. After an app crash, Settings offers a local report that you can copy manually.
 
@@ -40,7 +43,7 @@ Five quick taps on the project name open the wave animation. The support dialog 
 
 ### VPN routing
 
-Android assigns a default network per application. Include Volna in your VPN's per-app list if you use split tunneling. A Telegram-only VPN does not cover the local proxy's outgoing sockets. Standard opens new DC sockets on the selected VPN network. Profile mode switches the outbound inside the running Xray process. When Android removes the old network, TCP streams using it may need to reconnect.
+Android assigns a default network per application. Include Volna in your VPN's per-app list if you use split tunneling. A Telegram-only VPN does not cover the local proxy's outgoing sockets. Standard forwards new DC connections through the selected VPN network. Profile mode switches the outbound inside the running Xray process. When Android removes the old network, TCP streams using it may need to reconnect.
 
 ### Build from source
 
@@ -59,7 +62,7 @@ Find the APK in `app/build/outputs/apk/debug/`. Both Xray downloads are pinned b
 
 ```text
 Kotlin views → Java foreground service ← Android default network
-                  ├─ MTProto → Rust / JNI → WebSocket or direct TCP
+                  ├─ Standard → Rust / JNI → WebSocket or direct TCP
                   └─ SOCKS5  → Xray       → profile or direct TCP
 ```
 

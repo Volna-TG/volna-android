@@ -43,9 +43,10 @@ public final class VlessProfile {
   JSONObject outbound=new JSONObject().put("protocol","vless").put("settings",new JSONObject().put("vnext",new JSONArray().put(remote))).put("streamSettings",stream);
   return outbound;
  }
- static JSONObject config(int localPort,String localPassword,JSONObject outbound, String controlPath, String metricsPath, String healthPath, boolean direct) throws JSONException {
-  JSONObject socks=new JSONObject().put("auth","password").put("udp",false).put("accounts",new JSONArray().put(new JSONObject().put("user","volna").put("pass",localPassword)));
-  JSONObject inbound=new JSONObject().put("listen","127.0.0.1").put("port",localPort).put("protocol","socks").put("settings",socks);
+ static JSONObject config(String entrance,String localId,JSONObject outbound, String controlPath, String metricsPath, String healthPath, boolean direct) throws JSONException {
+  JSONObject tunnel = new JSONObject().put("decryption", "none")
+          .put("clients", new JSONArray().put(new JSONObject().put("id", localId)));
+  JSONObject inbound = new JSONObject().put("listen", entrance).put("protocol", "vless").put("settings", tunnel);
   inbound.put("tag", "telegram");
   String initial = direct ? "vpn" : "profile";
   JSONObject balancer = new JSONObject().put("tag", "active")

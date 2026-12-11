@@ -33,6 +33,7 @@ class MainActivity : Activity() {
     private var visible = false
     private var winterSnow: WinterSnow? = null
     private var openingTelegram = false
+    private var telegramDeadline = 0L
     private var lastState = ""
     private var dark = false
     private var background = 0
@@ -63,7 +64,8 @@ class MainActivity : Activity() {
         }
     }
     private val telegramTimeout = Runnable {
-        openingTelegram = false
+        if (!visible) return@Runnable
+        cancelTelegramWait()
         if (visible) toast("Не удалось запустить соединение")
     }
     private var activeDialog: Dialog? = null
@@ -76,12 +78,14 @@ class MainActivity : Activity() {
 
     override fun onCreate(state: Bundle?) {
         super.onCreate(state)
-        openTelegramFromWidget = fromWidget(intent) && intent.action == VolnaWidget.OPEN_TELEGRAM
+        openTelegramFromWidget = fromWidget(intent) && opensTelegram(intent)
         if (openTelegramFromWidget) intent.action = null
         openUpdateFromNotice = intent.action == UpdateCheckJob.OPEN_UPDATE || state?.getBoolean("open_update") == true
         if (intent.action == UpdateCheckJob.OPEN_UPDATE) intent.action = null
         UpdateCheckJob.schedule(this)
         font = Typeface.create("sans-serif", Typeface.NORMAL)
+        telegramDeadline = state?.getLong("telegram_deadline") ?: 0L
+        openingTelegram = telegramDeadline > SystemClock.uptimeMillis()
         pendingInstall = state?.getBoolean("pending_install") == true
         readyToInstall = state?.getBoolean("ready_install") == true
         val showConnection = fromWidget(intent) && intent.action == VolnaWidget.OPEN_CONNECTION
@@ -111,6 +115,7 @@ class MainActivity : Activity() {
             openTelegramFromWidget = false
             openTelegram()
         }
+        resumeTelegramWait()
         syncCatalog(false)
         if (!Prefs.get(this).getBoolean("support_shown", false)) showSupport()
         else if (activeDialog == null) maybeRequestNotifications()
@@ -123,9 +128,12 @@ class MainActivity : Activity() {
 
     private fun fromWidget(intent: Intent) = intent.component?.className == "$packageName.WidgetEntry"
 
+    private fun opensTelegram(intent: Intent) =
+        intent.action == VolnaWidget.OPEN_TELEGRAM || intent.action == LinkService.OPEN_TELEGRAM
+
     override fun onNewIntent(newIntent: Intent) {
         super.onNewIntent(newIntent)
-        if (fromWidget(newIntent) && newIntent.action == VolnaWidget.OPEN_TELEGRAM) {
+        if (fromWidget(newIntent) && opensTelegram(newIntent)) {
             if (visible) openTelegram() else openTelegramFromWidget = true
         } else if (fromWidget(newIntent) && newIntent.action == VolnaWidget.OPEN_CONNECTION) {
             if (!updateBusy && !importingProfiles) activeDialog?.dismiss()
@@ -154,7 +162,7 @@ class MainActivity : Activity() {
     override fun onPause() {
         visible = false
         winterSnow?.setPlaying(false)
-        cancelTelegramWait()
+        handler.removeCallbacks(telegramTimeout)
         updateWave?.end()
         screenAnimation?.end()
         powerIcon?.let { image ->
@@ -166,6 +174,12 @@ class MainActivity : Activity() {
         brandTaps = 0
         LinkService.removeListener(connectionChanged)
         super.onPause()
+    }
+
+    override fun onConfigurationChanged(newConfig: android.content.res.Configuration) {
+        super.onConfigurationChanged(newConfig)
+        applyPalette()
+        refreshPage()
     }
 
     override fun onDestroy() {
@@ -180,6 +194,7 @@ class MainActivity : Activity() {
 
     override fun onSaveInstanceState(out: Bundle) {
         out.putInt("page", page)
+        out.putLong("telegram_deadline", telegramDeadline)
         out.putBoolean("open_update", openUpdateFromNotice)
         out.putBoolean("pending_install", pendingInstall)
         out.putBoolean("ready_install", readyToInstall)
@@ -268,11 +283,15 @@ class MainActivity : Activity() {
         brandTaps++
         if (brandTaps == 5) {
             brandTaps = 0
-            val animated = motionEnabled()
-            val options = android.app.ActivityOptions.makeCustomAnimation(this,
-                if (animated) android.R.anim.fade_in else 0, if (animated) android.R.anim.fade_out else 0)
-            startActivity(Intent(this, WaveEasterEggActivity::class.java), options.toBundle())
+            openWave()
         }
+    }
+
+    private fun openWave() {
+        val animated = motionEnabled()
+        val options = android.app.ActivityOptions.makeCustomAnimation(this,
+            if (animated) android.R.anim.fade_in else 0, if (animated) android.R.anim.fade_out else 0)
+        startActivity(Intent(this, WaveEasterEggActivity::class.java), options.toBundle())
     }
 
     private fun render(direction: Int = 0, revealTheme: Boolean = false, scrollY: Int = 0) {
@@ -291,7 +310,7 @@ class MainActivity : Activity() {
         root = column().apply { setBackgroundColor(this@MainActivity.background) }
         val header = row().apply { setPadding(dp(24), dp(12), dp(20), dp(6)) }
         val brand = row()
-        val winter = winterSeason() && Prefs.get(this).getBoolean("winter", true)
+        val winter = winterEnabled(this)
         val mark = FrameLayout(this)
         mark.addView(icon(R.drawable.ic_wave, accent, 28), FrameLayout.LayoutParams(dp(28), dp(28), Gravity.CENTER))
         if (winter) {
@@ -443,7 +462,9 @@ class MainActivity : Activity() {
 
     private fun dialogStyle() = if (dark) R.style.VolnaDialogDark else R.style.VolnaDialog
 
-    private data class ModalAction(val label: String, val run: () -> Unit)
+    private class ModalAction(val label: String, val run: () -> Unit) {
+        var validate: (() -> Boolean)? = null
+    }
 
     private fun modal(
         title: String,
@@ -485,8 +506,10 @@ class MainActivity : Activity() {
             for (action in listOfNotNull(primary, secondary)) {
                 if (action === secondary && primary != null) space(panel, 6)
                 add(panel, modalButton(action.label, action === primary) {
-                    modal.dismiss()
-                    action.run()
+                    if (action.validate?.invoke() != false) {
+                        modal.dismiss()
+                        action.run()
+                    }
                 })
             }
         }
@@ -578,12 +601,19 @@ class MainActivity : Activity() {
             secondary = if (imported.isEmpty()) null else ModalAction("Управление профилями") { manageProfiles(imported) }
         ) { index ->
             if (entries[index].id != active?.id || runningProfileDiffers(entries[index])) {
-                Profiles.select(this, entries[index].id)
+                if (!selectCurrentProfile(entries[index].id)) return@choices
                 VolnaWidget.refresh(this)
                 if (LinkService.live != null) startConnection(true)
                 refreshPage()
             }
         }
+    }
+
+    private fun selectCurrentProfile(id: String): Boolean {
+        if (Profiles.select(this, id)) return true
+        toast("Профиль больше недоступен. Выберите другой.")
+        refreshPage()
+        return false
     }
 
     private fun runningProfileDiffers(profile: Profiles.Entry): Boolean {
@@ -601,8 +631,8 @@ class MainActivity : Activity() {
         choices("Быстрое подключение", profiles.map { it.name },
             primary = ModalAction("Добавить профиль", ::importProfiles)) { index ->
             val profile = profiles[index]
-            val restart = runningProfileDiffers(profile)
-            Profiles.select(this, profile.id)
+            val restart = runningProfileDiffers(profile) || LinkService.live?.isBackupActive() == true
+            if (!selectCurrentProfile(profile.id)) return@choices
             if (page != 0) navigate(0) else refreshPage()
             startConnection(restart)
         }
@@ -625,10 +655,16 @@ class MainActivity : Activity() {
                         "$delete?",
                         message = if (subscribed) "Будут удалены все профили из этой подписки." else null,
                         primary = ModalAction("Удалить") {
-                            try {
-                                Profiles.remove(this, entry)
-                                profilesChanged()
-                            } catch (_: Exception) { toast("Не удалось удалить профиль") }
+                            val app = applicationContext
+                            updateWorker.execute {
+                                val result = runCatching { Profiles.remove(app, entry) }
+                                runOnUiThread {
+                                    if (!isDestroyed && !isFinishing) {
+                                        if (result.isSuccess) profilesChanged()
+                                        else toast("Не удалось удалить профиль")
+                                    }
+                                }
+                            }
                         },
                         secondary = ModalAction("Отмена") { manageProfiles(entries) }
                     )
@@ -852,6 +888,41 @@ class MainActivity : Activity() {
         }
     }
 
+    private fun chooseLocalPort() {
+        val port = Prefs.localPort(this)
+        val field = EditText(ContextThemeWrapper(this, dialogStyle())).apply {
+            inputType = android.text.InputType.TYPE_CLASS_NUMBER
+            setSingleLine()
+            hint = "1024–65535"
+            if (port != 0) setText(port.toString())
+            selectAll()
+        }
+        modal("Порт прокси", "Этот порт используется для всех профилей. Если его изменить, примените новый прокси в Telegram.",
+            primary = ModalAction("Сохранить") {
+                val value = field.text.toString().toInt()
+                val service = LinkService.live
+                if (service != null) {
+                    service.changePort(value) { saved ->
+                        if (!isDestroyed && !isFinishing) {
+                            if (saved) {
+                                refreshPage()
+                                if (value != port) toast("Порт изменён. Откройте Telegram через «Волну».")
+                            } else toast("Не удалось применить порт. Проверьте, свободен ли он.")
+                        }
+                    }
+                } else {
+                    Prefs.get(this).edit().putInt("local_proxy_port", value).apply()
+                    refreshPage()
+                }
+            }.apply {
+                validate = {
+                    val valid = field.text.toString().toIntOrNull()?.let { it in 1024..65535 } ?: false
+                    if (!valid) field.error = "Введите порт от 1024 до 65535"
+                    valid
+                }
+            }) { body, _ -> add(body, field) }
+    }
+
     private fun chooseWebsite() {
         val field = EditText(ContextThemeWrapper(this, dialogStyle())).apply {
             inputType = android.text.InputType.TYPE_CLASS_TEXT or android.text.InputType.TYPE_TEXT_VARIATION_URI
@@ -861,12 +932,19 @@ class MainActivity : Activity() {
         }
         modal("Адрес сайта", "Адрес для получения профилей и обновлений приложения.",
             primary = ModalAction("Сохранить") {
-                try {
-                    Updates.changeSite(this, field.text.toString())
-                    UpdateCheckJob.schedule(this)
-                    refreshPage()
-                    syncCatalog(true)
-                } catch (_: Exception) { toast("Введите HTTPS-адрес сайта без пути") }
+                UpdateCheckJob.schedule(this)
+                refreshPage()
+                syncCatalog(true)
+            }.apply {
+                validate = {
+                    try {
+                        Updates.changeSite(this@MainActivity, field.text.toString())
+                        true
+                    } catch (_: Exception) {
+                        field.error = "Введите HTTPS-адрес сайта без пути"
+                        false
+                    }
+                }
             },
             secondary = ModalAction("Вернуть исходный адрес") {
                 Updates.changeSite(this, "")
@@ -913,7 +991,7 @@ class MainActivity : Activity() {
                 if (origin != Updates.site(app)) return@runOnUiThread
                 result.onSuccess { release ->
                     deferredRelease = release?.takeIf { it.origin == origin }
-                    if (release == null) Prefs.get(app).edit()
+                    Prefs.get(app).edit()
                         .putLong("update_last_check", System.currentTimeMillis()).apply()
                 }
                 if (!visible) return@runOnUiThread
@@ -1015,6 +1093,7 @@ class MainActivity : Activity() {
             runOnUiThread {
                 if (isDestroyed || isFinishing || cancelled) return@runOnUiThread
                 updateBusy = false
+                if (activeDialog === progress) activeDialog = null
                 progress.dismiss()
                 if (release.origin != Updates.site(app)) return@runOnUiThread
                 if (result.isSuccess) {
@@ -1054,7 +1133,7 @@ class MainActivity : Activity() {
             )
             return
         }
-        val uri = Uri.parse("content://app.volna.updates/${Updates.APK_NAME}")
+        val uri = Uri.parse("content://${packageName}.updates/${Updates.APK_NAME}")
         val install = Intent(Intent.ACTION_VIEW).apply {
             setDataAndType(uri, "application/vnd.android.package-archive")
             addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
@@ -1069,17 +1148,38 @@ class MainActivity : Activity() {
         val appearance = section("Внешний вид")
         settingRow(appearance, R.drawable.ic_sun_moon, "Тема", when (Prefs.get(this).getString("appearance", "system")) { "light" -> "Светлая"; "dark" -> "Тёмная"; else -> "Как на устройстве" }) { chooseTheme() }
         divider(appearance); toggle(appearance, R.drawable.ic_sliders_horizontal, "Анимации", "Переходы и отклики интерфейса", "motion", true)
-        if (winterSeason()) {
-            divider(appearance)
-            toggle(appearance, R.drawable.ic_winter_hat, "Зимнее оформление", "Снег и праздничные детали", "winter", true)
+        divider(appearance)
+        settingRow(appearance, R.drawable.ic_refresh_cw, "Анимация волны", action = ::openWave)
+        divider(appearance)
+        val winterPrefs = Prefs.get(this)
+        val winterMode = when {
+            !winterPrefs.getBoolean("winter", true) -> 2
+            winterPrefs.getBoolean("winter_always", false) -> 1
+            else -> 0
+        }
+        val winterModes = listOf("Зимой", "Весь год", "Выключено")
+        settingRow(appearance, R.drawable.ic_winter_hat, "Снежинки", winterModes[winterMode]) {
+            choices("Снежинки", winterModes, winterMode) { index ->
+                winterPrefs.edit().putBoolean("winter", index != 2)
+                    .putBoolean("winter_always", index == 1).apply()
+                refreshPage()
+                VolnaWidget.refresh(this)
+            }
         }
         val connection = section("Подключение")
         settingRow(connection, R.drawable.ic_wifi, "Профиль", routeLabel()) { chooseRoute() }
         divider(connection); settingRow(connection, R.drawable.ic_shield_check, "Запасной профиль",
             Profiles.backup(this)?.takeUnless { it.id == Profiles.selected(this)?.id }?.name ?: "Выключен", ::chooseBackup)
+        divider(connection); toggle(connection, R.drawable.ic_refresh_cw, "Перебирать профили",
+            "Если резерв не отвечает, пробовать другие профили из списка", "rotate_profiles", false)
+        val port = Prefs.localPort(this)
+        divider(connection); settingRow(connection, R.drawable.ic_link, "Порт прокси",
+            if (port == 0) "Выберется при запуске" else port.toString(), ::chooseLocalPort)
         divider(connection); settingRow(connection, R.drawable.ic_power, "Мои профили", "Быстрое подключение") { quickConnectProfiles() }
         divider(connection); settingRow(connection, R.drawable.ic_link, "Скопировать ссылку Telegram") {
-            try { getSystemService(ClipboardManager::class.java).setPrimaryClip(ClipData.newPlainText("Волна", Prefs.link(this))); toast("Ссылка скопирована") } catch (_: IllegalStateException) { toast("Сначала запустите подключение") }
+            try { getSystemService(ClipboardManager::class.java).setPrimaryClip(ClipData.newPlainText("Волна", Prefs.link(this)).apply {
+                description.extras = android.os.PersistableBundle().apply { putBoolean("android.content.extra.IS_SENSITIVE", true) }
+            }); toast("Ссылка скопирована") } catch (_: IllegalStateException) { toast("Сначала запустите подключение") }
         }
         val battery = section("Работа в фоне")
         toggle(battery, R.drawable.ic_smartphone, "Запуск при открытии", "Включать соединение вместе с приложением", "open_start", false)
@@ -1089,7 +1189,7 @@ class MainActivity : Activity() {
             try { startActivity(Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS)) } catch (_: Exception) { toast("Настройки недоступны") }
         }
         val updates = section("Обновления")
-        settingRow(updates, R.drawable.ic_link, "Адрес сайта", java.net.URI.create(Updates.site(this)).host, ::chooseWebsite)
+        settingRow(updates, R.drawable.ic_link, "Адрес сайта", java.net.URI.create(Updates.site(this)).host ?: "Не задан", ::chooseWebsite)
         divider(updates)
         settingRow(updates, R.drawable.ic_refresh_cw, "Обновить профили", "Каталог сайта «Волны»") { syncCatalog(true) }
         if (ProfileCatalog.canRollback(this)) {
@@ -1166,8 +1266,10 @@ class MainActivity : Activity() {
         val detail = when (stage) {
             ConnectionStage.OFF -> "Включите прокси, затем откройте Telegram."
             ConnectionStage.STARTING -> "Запускаем выбранный профиль."
-            ConnectionStage.ROUTING -> "Подбираем маршрут для Telegram."
-            ConnectionStage.WAITING -> if (service?.paused == true) "Через VPN телефона. Откройте Telegram и подтвердите подключение."
+            ConnectionStage.ROUTING -> if (service?.needsTelegramSetup() == false)
+                "Telegram переподключится к сохранённому адресу прокси." else "Подбираем маршрут для Telegram."
+            ConnectionStage.WAITING -> if (backup) "Резерв включён. Если Telegram не подключился, проверьте настройки прокси."
+                else if (service?.paused == true) "Через VPN телефона. Откройте Telegram и подтвердите подключение."
                 else "Откройте Telegram и подтвердите прокси, если приложение попросит."
             ConnectionStage.ACTIVE -> if (service?.paused == true) "Последние данные получены через VPN телефона."
                 else "Прокси недавно получил данные для Telegram."
@@ -1239,19 +1341,40 @@ class MainActivity : Activity() {
         if (LinkService.live?.isRunning() == true) { launchTelegram(); return }
         if (startConnection()) {
             openingTelegram = true
-            handler.postDelayed(telegramTimeout, 10_800)
+            telegramDeadline = SystemClock.uptimeMillis() + 16_000
+            resumeTelegramWait()
         }
     }
+    private fun resumeTelegramWait() {
+        if (!openingTelegram || !visible) return
+        if (LinkService.live?.isRunning() == true) {
+            cancelTelegramWait()
+            launchTelegram()
+        } else {
+            handler.removeCallbacks(telegramTimeout)
+            handler.postAtTime(telegramTimeout, telegramDeadline)
+        }
+    }
+
     private fun cancelTelegramWait() {
         openingTelegram = false
+        telegramDeadline = 0
         handler.removeCallbacks(telegramTimeout)
     }
     private fun launchTelegram() {
-        try { startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(Prefs.link(this)))) }
-        catch (_: ActivityNotFoundException) {
-            try { startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(Prefs.link(this).replace("tg://", "https://t.me/")))) }
-            catch (_: Exception) { toast("Установите Telegram и попробуйте снова") }
-        } catch (_: IllegalStateException) { toast("Сначала запустите подключение") }
+        val uri = try { Uri.parse(Prefs.link(this)) }
+        catch (_: IllegalStateException) { toast("Сначала запустите подключение"); return }
+        for (client in listOf("org.telegram.messenger", "org.telegram.messenger.web", "org.thunderdog.challegram")) {
+            try {
+                startActivity(Intent(Intent.ACTION_VIEW, uri).setPackage(client))
+                return
+            } catch (_: ActivityNotFoundException) {
+                continue
+            } catch (_: SecurityException) {
+                continue
+            }
+        }
+        toast("Откройте настройки прокси в Telegram и добавьте ссылку вручную")
     }
     private fun toast(value: String) { Toast.makeText(this, value, Toast.LENGTH_SHORT).show() }
 }

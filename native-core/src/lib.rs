@@ -12,8 +12,24 @@ static STREAMS: OnceLock<Mutex<HashMap<i64, Arc<Mutex<crypto::Stream>>>>> = Once
 static NEXT: AtomicI64 = AtomicI64::new(1);
 fn streams() -> &'static Mutex<HashMap<i64, Arc<Mutex<crypto::Stream>>>> { STREAMS.get_or_init(|| Mutex::new(HashMap::new())) }
 
+const MAX_CHUNK_BYTES: i32 = 64 * 1024;
+
+fn array_size(env: &mut JNIEnv, input: &JByteArray, range: std::ops::RangeInclusive<i32>) -> bool {
+    match env.get_array_length(input) {
+        Ok(length) if range.contains(&length) => true,
+        Ok(_) => {
+            let _ = env.throw_new("java/lang/IllegalArgumentException", "Invalid cipher input length");
+            false
+        }
+        Err(_) => false,
+    }
+}
+
 #[no_mangle]
 pub extern "system" fn Java_app_volna_NativeCrypto_create(mut env: JNIEnv, _: JClass, key: JByteArray, iv: JByteArray) -> jlong {
+    if !array_size(&mut env, &key, 32..=32) || !array_size(&mut env, &iv, 16..=16) {
+        return 0;
+    }
     let Ok(key) = env.convert_byte_array(&key).map(Zeroizing::new) else { return 0; };
     let Ok(iv) = env.convert_byte_array(&iv).map(Zeroizing::new) else { return 0; };
     let result = crypto::stream(&key, &iv);
@@ -28,6 +44,9 @@ pub extern "system" fn Java_app_volna_NativeCrypto_create(mut env: JNIEnv, _: JC
 
 #[no_mangle]
 pub extern "system" fn Java_app_volna_NativeCrypto_apply(mut env: JNIEnv, _: JClass, handle: jlong, input: JByteArray) -> jbyteArray {
+    if !array_size(&mut env, &input, 0..=MAX_CHUNK_BYTES) {
+        return std::ptr::null_mut();
+    }
     let Ok(mut bytes) = env.convert_byte_array(&input).map(Zeroizing::new) else { return std::ptr::null_mut(); };
     let cipher = streams().lock().ok().and_then(|map| map.get(&handle).cloned());
     let result = match cipher {
@@ -45,6 +64,9 @@ pub extern "system" fn Java_app_volna_NativeCrypto_release(_: JNIEnv, _: JClass,
 
 #[no_mangle]
 pub extern "system" fn Java_app_volna_NativeCrypto_parseHandshake(env: JNIEnv, _: JClass, raw: JByteArray, secret: JByteArray) -> jintArray {
+    if !matches!(env.get_array_length(&raw), Ok(64)) || !matches!(env.get_array_length(&secret), Ok(16)) {
+        return std::ptr::null_mut();
+    }
     let Ok(raw) = env.convert_byte_array(&raw) else { return std::ptr::null_mut(); };
     let Ok(secret) = env.convert_byte_array(&secret).map(Zeroizing::new) else { return std::ptr::null_mut(); };
     let parsed = crypto::handshake(&raw, &secret);
@@ -74,6 +96,9 @@ where F: FnOnce(&[u8]) -> Result<(), &'static str> {
 
 #[no_mangle]
 pub extern "system" fn Java_app_volna_NativeCrypto_transcodeNative(mut env: JNIEnv, _: JClass, decrypt: jlong, encrypt: jlong, input: JByteArray) -> jbyteArray {
+    if !array_size(&mut env, &input, 0..=MAX_CHUNK_BYTES) {
+        return std::ptr::null_mut();
+    }
     let Ok(mut bytes) = env.convert_byte_array(&input).map(Zeroizing::new) else { return std::ptr::null_mut(); };
     let result = apply_pair(decrypt, encrypt, &mut bytes, |_| Ok(()));
     if let Err(message) = result { if !env.exception_check().unwrap_or(true) { let _ = env.throw_new("java/lang/IllegalStateException", message); } return std::ptr::null_mut(); }
@@ -82,6 +107,9 @@ pub extern "system" fn Java_app_volna_NativeCrypto_transcodeNative(mut env: JNIE
 
 #[no_mangle]
 pub extern "system" fn Java_app_volna_NativeCrypto_transcodePacketNative(mut env: JNIEnv, _: JClass, decrypt: jlong, encrypt: jlong, input: JByteArray) -> jobjectArray {
+    if !array_size(&mut env, &input, 0..=MAX_CHUNK_BYTES) {
+        return std::ptr::null_mut();
+    }
     let Ok(mut bytes) = env.convert_byte_array(&input).map(Zeroizing::new) else { return std::ptr::null_mut(); };
     let mut plain = None;
     let result = apply_pair(decrypt, encrypt, &mut bytes, |value| {

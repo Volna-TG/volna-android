@@ -46,6 +46,10 @@ jobs:
           java -cp build/tests app.volna.FramingTest
           javac -d build/tests app/src/main/java/app/volna/{RawWebSocket,Dns}.java tests/RawWebSocketTest.java
           java -cp build/tests app.volna.RawWebSocketTest
+          javac -d build/tests app/src/main/java/app/volna/{ListenerPort,LocalProxy,SocksRequest}.java tests/LocalProxyTest.java
+          java -cp build/tests app.volna.LocalProxyTest
+          javac -d build/tests app/src/main/java/app/volna/TelegramProbe.java tests/TelegramProbeTest.java
+          java -cp build/tests app.volna.TelegramProbeTest
       - run: ANDROID_NDK_HOME="$ANDROID_HOME/ndk/27.2.12479018" bash scripts/build-xray-armv7.sh
       - run: bash gradlew assembleDebug
       - name: Check APK resources for Android 11+

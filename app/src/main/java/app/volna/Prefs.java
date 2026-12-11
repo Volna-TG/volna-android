@@ -22,6 +22,11 @@ public final class Prefs {
   pendingSecret = prefs.edit().putString("secret", secret).commit() ? null : secret;
   return secret;
  }
+ static int localPort(Context context) {
+  SharedPreferences prefs = get(context);
+  int port = prefs.getInt("local_proxy_port", prefs.getInt("socks_port", 0));
+  return port >= 1024 && port <= 65535 ? port : 0;
+ }
  public static String socksPassword(Context c){return secret(c);}
  public static String link(Context c){
   LinkService service=LinkService.live;

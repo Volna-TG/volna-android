@@ -114,10 +114,10 @@ def publish(args):
 
     target = str(args.target.resolve())
     badging = tool_output("aapt2", "dump", "badging", target)
-    version = re.search(r"^package: name='app\.volna' versionCode='([0-9]+)' versionName='([^']*)'(?: |$)",
+    version = re.search(r"^package: name='app\.volna\.android' versionCode='([0-9]+)' versionName='([^']*)'(?: |$)",
                         badging, re.MULTILINE)
     if version is None:
-        raise ValueError("target APK must have package app.volna and valid version metadata")
+        raise ValueError("target APK must have package app.volna.android and valid version metadata")
     if int(version[1]) != args.code or version[2] != args.version:
         raise ValueError("target APK version does not match --version and --code")
     verification = tool_output("apksigner", "verify", "--print-certs", target)

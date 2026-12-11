@@ -18,33 +18,105 @@ public final class LinkService extends Service {
  private volatile XrayEngine xray;
  private volatile TgWebEngine standard;
 
+ private volatile LocalProxy local;
+ static final String OPEN_TELEGRAM = "app.volna.OPEN_PROXY";
+ private final Set<String> failedRoutes = new java.util.LinkedHashSet<>();
+ private static final int RECOVERY_MINUTES = 5;
+ private static final ExecutorService probes = Executors.newSingleThreadExecutor();
+ private ScheduledFuture<?> recoveryTask, rotationTask;
+ private boolean checkingXray;
+ private final java.util.concurrent.atomic.AtomicBoolean backgroundCheckQueued = new java.util.concurrent.atomic.AtomicBoolean();
+ private volatile boolean telegramConfigured;
+ private boolean recoveryRunning;
+ private volatile boolean halted;
+ private int recoveryDelay = RECOVERY_MINUTES;
+ private long selectionGeneration;
+
  String telegramLink(String secret) {
-  TgWebEngine engine = standard;
-  if (engine != null && engine.isRunning()) {
-   int port = engine.getPort();
-   if (port > 0) return "tg://proxy?server=127.0.0.1&port=" + port + "&secret=dd" + secret;
-  }
-  int port = socksPort();
-  if (port > 0) return "tg://socks?server=127.0.0.1&port=" + port + "&user=volna&pass=" + secret;
-  throw new IllegalStateException("Сначала запустите подключение");
+  LocalProxy proxy = local;
+  if (proxy == null || !isRunning()) throw new IllegalStateException("Сначала запустите подключение");
+  return "tg://socks?server=127.0.0.1&port=" + proxy.port() + "&user=volna&pass=" + secret;
  }
 
- public boolean isStandard() { return standard != null; }
- public int socksPort(){XrayEngine x=xray;return x!=null?x.getPort():0;}
  public boolean isRunning(){
   TgWebEngine engine = standard;
-  return engine != null && engine.isRunning() || socksPort() > 0;
+  XrayEngine socks = xray;
+  return local != null && (engine != null && engine.isRunning() || socks != null && socks.isRunning());
  }
  public boolean isReady(){
   TgWebEngine engine = standard;
-  return engine != null ? engine.isRunning() && (paused || engine.isRouteReady()) : socksPort() > 0;
+  XrayEngine socks = xray;
+  return local != null && (engine != null ? engine.isRunning() && (paused || engine.isRouteReady())
+          : socks != null && socks.isRunning());
+ }
+
+ void changePort(int value, java.util.function.Consumer<Boolean> result) {
+  serial.execute(() -> {
+   LocalProxy previous = local;
+   try {
+    if (destroyed || halted) { resultOnMain(result, false); return; }
+    if (previous != null && previous.port() == value) {
+     resultOnMain(result, true);
+     return;
+    }
+    LocalProxy next = bindLocal(value);
+    local = next;
+    if (previous != null) previous.close();
+    attachRoute();
+    telegramConfigured = false;
+    Prefs.get(this).edit().remove("telegram_confirmed_port").apply();
+    lastTraffic = awaitingReply = 0;
+    checkedStall = false;
+    TgWebEngine active = standard;
+    if (active != null) active.resetTraffic();
+    refreshStage();
+    notifyState();
+    resultOnMain(result, true);
+   } catch (java.io.IOException busy) {
+    resultOnMain(result, false);
+   }
+  });
+ }
+
+ private void resultOnMain(java.util.function.Consumer<Boolean> result, boolean saved) {
+  new Handler(Looper.getMainLooper()).post(() -> result.accept(saved));
+ }
+
+ private LocalProxy bindLocal(int port) throws java.io.IOException {
+  LocalProxy proxy = new LocalProxy(port, () -> serial.execute(() -> {
+   if (destroyed || halted || local == null || !local.failed()) return;
+   LocalProxy failed = local;
+   local = null;
+   if (failed != null) failed.close();
+   stopWithError("Локальный прокси остановился.");
+  }));
+  Prefs.get(this).edit().putInt("local_proxy_port", proxy.port()).apply();
+  telegramConfigured = Prefs.get(this).getInt("telegram_confirmed_port", -1) == proxy.port();
+  return proxy;
+ }
+
+ private void attachRoute() {
+  LocalProxy proxy = local;
+  if (proxy == null) return;
+  TgWebEngine mt = standard;
+  XrayEngine socks = xray;
+  byte[] password = Prefs.socksPassword(this).getBytes(java.nio.charset.StandardCharsets.US_ASCII);
+  if (mt != null && mt.isRunning()) proxy.setRoute(client -> mt.handleClient(client, password));
+  else if (socks != null && socks.isRunning()) proxy.setRoute(client -> socks.forward(client, password, () -> {
+   if (!getSystemService(PowerManager.class).isInteractive() && backgroundCheckQueued.compareAndSet(false, true)) {
+    serial.schedule(() -> {
+     backgroundCheckQueued.set(false);
+     if (!destroyed && !halted && socks == xray && fallbackEnabled()) checkXray(socks);
+    }, 8, TimeUnit.SECONDS);
+   }
+  }));
+  else proxy.setRoute(null);
  }
  public volatile String error="";
  public volatile boolean paused,starting;
  volatile ConnectionStage stage = ConnectionStage.STARTING;
  private volatile Profiles.Entry activeProfile;
  private volatile boolean backupActive;
- private boolean backupUsed;
  private int failures;
  private volatile long networkGeneration;
  private long downlink, uplink, lastTraffic, awaitingReply;
@@ -79,6 +151,7 @@ public final class LinkService extends Service {
      XrayEngine.Traffic traffic = current.traffic();
      if (traffic.received > downlink) {
       lastTraffic = now;
+      rememberTelegram();
       awaitingReply = 0;
       checkedStall = false;
       failures = 0;
@@ -89,7 +162,7 @@ public final class LinkService extends Service {
      }
      downlink = traffic.received;
      uplink = traffic.sent;
-     if (awaitingReply != 0 && now - awaitingReply >= 9000 && !checkedStall && reserve() != null
+     if (awaitingReply != 0 && now - awaitingReply >= 9000 && !checkedStall && canCheckRoute()
              && (retryTask == null || retryTask.isDone())) {
       checkedStall = true;
       checkXray(current);
@@ -100,10 +173,79 @@ public final class LinkService extends Service {
   }, 0, 3, TimeUnit.SECONDS);
  }
 
+ private boolean canCheckRoute() {
+  return !destroyed && !halted && directNetwork == null && defaultNetwork != null && fallbackEnabled();
+ }
+
+ private boolean fallbackEnabled() {
+  return Profiles.backup(this) != null || Prefs.get(this).getBoolean("rotate_profiles", false);
+ }
+
  private Profiles.Entry reserve() {
-  if (destroyed || backupUsed || directNetwork != null || defaultNetwork == null || activeProfile == null) return null;
-  Profiles.Entry candidate = Profiles.backup(this);
-  return candidate != null && !candidate.id.equals(activeProfile.id) ? candidate : null;
+  if (destroyed || halted || directNetwork != null || defaultNetwork == null || activeProfile == null
+          || !fallbackEnabled()) return null;
+  Profiles.Entry primary = Profiles.selected(this);
+  Profiles.Entry configured = Profiles.backup(this);
+  if (canTry(configured, primary)) return configured;
+  if (Prefs.get(this).getBoolean("rotate_profiles", false)) {
+   for (Profiles.Entry candidate : Profiles.list(this)) {
+    if (canTry(candidate, primary)) return candidate;
+   }
+  }
+  return null;
+ }
+
+ private boolean canTry(Profiles.Entry candidate, Profiles.Entry primary) {
+  return candidate != null && !candidate.id.equals(activeProfile.id)
+          && (primary == null || !candidate.id.equals(primary.id)) && !failedRoutes.contains(candidate.id);
+ }
+
+ private void scheduleRecovery(long minutes) {
+  if (recoveryTask != null) recoveryTask.cancel(false);
+  if (destroyed || halted || !backupActive || directNetwork != null || defaultNetwork == null || recoveryRunning) return;
+  recoveryTask = serial.schedule(this::probePrimary, minutes, TimeUnit.MINUTES);
+ }
+
+ private void probePrimary() {
+  Profiles.Entry primary = Profiles.selected(this);
+  if (destroyed || halted || !backupActive || directNetwork != null || defaultNetwork == null || recoveryRunning
+          || primary == null || activeProfile == null || primary.id.equals(activeProfile.id)) return;
+  recoveryRunning = true;
+  long generation = networkGeneration;
+  long selection = selectionGeneration;
+  probes.execute(() -> {
+   boolean healthy = false;
+   try {
+    if (Profiles.STANDARD.equals(primary.id)) healthy = TgWebEngine.probeTelegram();
+    else {
+     XrayEngine probe = new XrayEngine();
+     try {
+      org.json.JSONObject outbound = ProxyProfile.parse(primary.link).outbound;
+      probe.start(this, outbound, false,
+              () -> destroyed || halted || generation != networkGeneration, () -> { });
+      healthy = probe.probeTelegram();
+     } finally { probe.stop(); }
+    }
+   } catch (Exception | LinkageError unavailable) { }
+   boolean passed = healthy;
+   serial.execute(() -> {
+    recoveryRunning = false;
+    if (destroyed || halted || !backupActive || directNetwork != null) return;
+    Profiles.Entry selected = Profiles.selected(this);
+    if (generation == networkGeneration && selection == selectionGeneration && selected != null
+            && primary.id.equals(selected.id) && primary.link.equals(selected.link) && passed) {
+     closeEngine();
+     backupActive = false;
+     failedRoutes.clear();
+     recoveryDelay = RECOVERY_MINUTES;
+     failures = 0;
+     startEngine(selected);
+    } else {
+     recoveryDelay = Math.min(20, recoveryDelay + RECOVERY_MINUTES);
+     scheduleRecovery(recoveryDelay);
+    }
+   });
+  });
  }
 
  private void scheduleCheck(Runnable task) {
@@ -111,28 +253,83 @@ public final class LinkService extends Service {
   retryTask = serial.schedule(() -> { if (!destroyed) task.run(); }, 2, TimeUnit.SECONDS);
  }
 
- private void checkXray(XrayEngine engine) {
-  if (Endpoints.dataCenter(2) == null || reserve() == null || engine != xray || !engine.isRunning() || (recentTraffic() && awaitingReply == 0)) return;
-  long generation = networkGeneration;
-  boolean healthy = engine.probeTelegram();
-  if (destroyed || generation != networkGeneration || engine != xray || reserve() == null) return;
-  if (!healthy) try { healthy = engine.traffic().received > downlink; } catch (Exception unavailable) { }
-  if (healthy) {
-   failures = 0;
-   error = "";
-   refreshStage();
-  } else {
-   error = "Telegram не ответил по выбранному маршруту.";
-   refreshStage();
-   if (++failures >= 2) useReserve();
-   else scheduleCheck(() -> checkXray(engine));
-  }
+ private void scheduleStandardCheck(TgWebEngine current) {
+  if (retryTask != null) retryTask.cancel(false);
+  retryTask = serial.schedule(() -> {
+   if (standard == current && canCheckRoute()) current.retryProbe();
+  }, 30, TimeUnit.SECONDS);
  }
+
+ private void checkXray(XrayEngine engine) {
+  if (Endpoints.dataCenter(2) == null || !canCheckRoute() || checkingXray || engine != xray
+          || !engine.isRunning() || (recentTraffic() && awaitingReply == 0)) return;
+  checkingXray = true;
+  long generation = networkGeneration;
+  probes.execute(() -> {
+   boolean healthy = engine.probeTelegram();
+   serial.execute(() -> {
+    checkingXray = false;
+    if (engine != xray || !canCheckRoute()) return;
+    if (generation != networkGeneration) {
+     scheduleCheck(() -> checkXray(engine));
+     return;
+    }
+    try {
+     XrayEngine.Traffic traffic = engine.traffic();
+     if (traffic.received > downlink) {
+      downlink = traffic.received;
+      lastTraffic = SystemClock.elapsedRealtime();
+      rememberTelegram();
+      healthyXray();
+      return;
+     }
+    } catch (Exception unavailable) { }
+    if (healthy || (recentTraffic() && awaitingReply == 0)) {
+     healthyXray();
+     return;
+    }
+    error = "Telegram не ответил по выбранному маршруту.";
+    refreshStage();
+    if (++failures >= 2) useReserve();
+    else scheduleCheck(() -> checkXray(engine));
+   });
+  });
+ }
+
+ private void healthyXray() {
+  failures = 0;
+  awaitingReply = 0;
+  checkedStall = false;
+  error = "";
+  refreshStage();
+ }
+
+ private void rememberTelegram() {
+  LocalProxy proxy = local;
+  if (proxy == null || telegramConfigured) return;
+  telegramConfigured = true;
+  Prefs.get(this).edit().putInt("telegram_confirmed_port", proxy.port()).apply();
+ }
+
+ boolean needsTelegramSetup() { return !telegramConfigured; }
 
  private void useReserve() {
   Profiles.Entry fallback = reserve();
-  if (fallback == null) return;
-  backupUsed = true;
+  if (fallback == null) {
+   if (canCheckRoute() && (rotationTask == null || rotationTask.isDone())) {
+    rotationTask = serial.schedule(() -> {
+     rotationTask = null;
+     if (!canCheckRoute()) return;
+     failedRoutes.clear();
+     failures = 0;
+     if (xray != null) checkXray(xray);
+     else if (standard != null) standard.retryProbe();
+    }, 2, TimeUnit.MINUTES);
+   }
+   return;
+  }
+  failedRoutes.add(activeProfile.id);
+  recoveryDelay = RECOVERY_MINUTES;
   backupActive = true;
   closeEngine();
   startEngine(fallback);
@@ -141,7 +338,7 @@ public final class LinkService extends Service {
  private synchronized void refreshStage() {
   ConnectionStage next = starting ? ConnectionStage.STARTING : !error.isEmpty() ? ConnectionStage.ERROR
           : recentTraffic() ? ConnectionStage.ACTIVE : lastTrafficTime() != 0 && isReady() ? ConnectionStage.IDLE
-          : isReady() ? ConnectionStage.WAITING
+          : isReady() ? (telegramConfigured ? ConnectionStage.ROUTING : ConnectionStage.WAITING)
           : isRunning() ? ConnectionStage.ROUTING : ConnectionStage.STARTING;
   if (next != stage) {
    stage = next;
@@ -204,8 +401,11 @@ public final class LinkService extends Service {
      uplink = traffic.sent;
     } catch (Exception ignored) { }
     failures = 0;
+    failedRoutes.clear();
+    recoveryDelay = RECOVERY_MINUTES;
+    scheduleRecovery(recoveryDelay);
     if (retryTask != null) retryTask.cancel(false);
-    if (current != null && !direct && reserve() != null) scheduleCheck(() -> checkXray(current));
+    if (current != null && !direct && canCheckRoute()) scheduleCheck(() -> checkXray(current));
    }
    if (isRunning()) {
     if (direct || networkChanged) error = "";
@@ -238,8 +438,11 @@ public final class LinkService extends Service {
   registerReceiver(screenChanges, screens);
   preferences=(prefs,key)->{
    if ("sleep_vpn".equals(key)) main.post(() -> updatePolicy(false));
-   if ("backup_profile_id".equals(key) && !destroyed) try { serial.execute(() -> {
+   if (("backup_profile_id".equals(key) || "rotate_profiles".equals(key)) && !destroyed) try { serial.execute(() -> {
     failures = 0;
+    failedRoutes.clear();
+    recoveryDelay = RECOVERY_MINUTES;
+    scheduleRecovery(recoveryDelay);
     if (retryTask != null) retryTask.cancel(false);
     if (reserve() == null || error.isEmpty() && recentTraffic()) return;
     XrayEngine route = xray;
@@ -253,15 +456,19 @@ public final class LinkService extends Service {
   signal();
  }
  public int onStartCommand(Intent intent,int flags,int id){
-  if(intent!=null&&STOP.equals(intent.getAction())){Prefs.get(this).edit().putBoolean("wanted",false).apply();stopSelf();return START_NOT_STICKY;}
+  if(intent!=null&&STOP.equals(intent.getAction())){halted=true;Prefs.get(this).edit().putBoolean("wanted",false).apply();stopSelf();return START_NOT_STICKY;}
   Prefs.get(this).edit().putBoolean("wanted",true).apply();
   serial.execute(() -> {
-   if (destroyed) return;
+   if (destroyed || halted) return;
    boolean restart = intent != null && RESTART.equals(intent.getAction());
-   if (restart) closeEngine();
+   if (restart) {
+    selectionGeneration++;
+    closeEngine();
+   }
    if (restart || (!isRunning() && !starting)) {
     backupActive = false;
-    backupUsed = false;
+    failedRoutes.clear();
+    recoveryDelay = RECOVERY_MINUTES;
     failures = 0;
     startEngine(Profiles.selected(this));
    }
@@ -270,26 +477,42 @@ public final class LinkService extends Service {
  }
 
  private void engineFailed(String message) {
-  if (destroyed) return;
+  if (destroyed || halted) return;
   error = message;
   closeEngine();
-  if (destroyed) return;
-  if (reserve() != null) {
-   if (++failures >= 2) useReserve();
-   else {
-    refreshStage();
-    Profiles.Entry current = activeProfile;
-    engineRetryTask = serial.schedule(() -> startEngine(current), 2, TimeUnit.SECONDS);
-   }
-   return;
+  if (destroyed || halted) return;
+  if (local != null && activeProfile != null && fallbackEnabled() && ++failures < 2) {
+   refreshStage();
+   Profiles.Entry current = activeProfile;
+   engineRetryTask = serial.schedule(() -> startEngine(current), 2, TimeUnit.SECONDS);
+  } else if (reserve() != null) {
+   useReserve();
+  } else if (local != null && activeProfile != null && fallbackEnabled()) {
+   refreshStage();
+   engineRetryTask = serial.schedule(() -> {
+    Profiles.Entry primary = Profiles.selected(this);
+    failedRoutes.clear();
+    backupActive = false;
+    failures = 0;
+    startEngine(primary);
+   }, 60, TimeUnit.SECONDS);
+  } else {
+   stopWithError(message);
   }
+ }
+
+ private void stopWithError(String message) {
+  error = message;
+  closeEngine();
   Prefs.get(this).edit().putString("last_error", error).putBoolean("wanted", false).apply();
   refreshStage();
   main.post(() -> { if (!destroyed && !isRunning() && !starting) stopSelf(); });
  }
 
+ private static final class PortUnavailable extends Exception { }
+
  private void startEngine(Profiles.Entry profile){
-  if (destroyed) return;
+  if (destroyed || halted) return;
   if (engineRetryTask != null) {
    engineRetryTask.cancel(false);
    engineRetryTask = null;
@@ -304,6 +527,12 @@ public final class LinkService extends Service {
   String failureMessage = null;
   try {
    lock.acquire(15000);
+   if (local == null) {
+    try { local = bindLocal(Prefs.localPort(this)); }
+    catch (java.io.IOException busy) {
+     throw new PortUnavailable();
+    }
+   }
    if (profile == null) throw new IllegalStateException("Сначала добавьте профиль");
    if (Profiles.STANDARD.equals(profile.id)) {
     startStandard();
@@ -313,15 +542,17 @@ public final class LinkService extends Service {
     if (destroyed) return;
     XrayEngine current = new XrayEngine();
     xray = current;
-    current.start(this, outbound, Prefs.socksPassword(this), direct, () -> destroyed, () -> {
+    current.start(this, outbound, direct, () -> destroyed, () -> {
      if (destroyed) return;
      serial.execute(() -> {
       if (!destroyed && xray == current) engineFailed("Ядро подключения остановилось");
      });
     });
     paused = direct;
-    if (reserve() != null) scheduleCheck(() -> checkXray(current));
+    if (canCheckRoute()) scheduleCheck(() -> checkXray(current));
    }
+  } catch (PortUnavailable busy) {
+   failureMessage = "Локальный порт занят. Выберите другой порт в настройках «Волны».";
   } catch (Exception | LinkageError failure) {
    failureMessage = "Не удалось запустить подключение. Проверьте выбранный профиль.";
   } finally {
@@ -332,16 +563,21 @@ public final class LinkService extends Service {
   if (destroyed) return;
   if (failureMessage != null) engineFailed(failureMessage);
   else {
+   attachRoute();
    notifyState();
    watchTraffic();
+   scheduleRecovery(recoveryDelay);
   }
  }
  private void startStandard() throws Exception {
   if (destroyed) return;
   TgWebEngine current = new TgWebEngine();
   standard = current;
-  current.setFatalErrorListener(message -> serial.execute(() -> {
-   if (!destroyed && standard == current) engineFailed("Локальный прокси остановился");
+  current.setFirstTrafficListener(() -> serial.execute(() -> {
+   if (!destroyed && !halted && standard == current) {
+    rememberTelegram();
+    refreshStage();
+   }
   }));
   current.setRouteStateListener((ready, message, routeGeneration) -> {
    long generation = networkGeneration;
@@ -352,9 +588,9 @@ public final class LinkService extends Service {
     if (ready || recentTraffic()) {
      failures = 0;
      if (retryTask != null) retryTask.cancel(false);
-    } else if (reserve() != null) {
+    } else if (canCheckRoute()) {
      if (++failures >= 2) useReserve();
-     else scheduleCheck(current::retryProbe);
+     else scheduleStandardCheck(current);
     }
     refreshStage();
    });
@@ -362,10 +598,8 @@ public final class LinkService extends Service {
   RouteOptions options = new RouteOptions();
   options.vpnNetwork = () -> directNetwork;
   paused = directNetwork != null;
-  int port = Prefs.get(this).getInt("standard_port", 1443);
   if (defaultNetwork == null) current.networkChanged(true);
-  current.start(port, Prefs.secret(this), options);
-  Prefs.get(this).edit().putInt("standard_port", current.getPort()).apply();
+  current.start(options);
  }
 
  static void profilesChanged() {
@@ -377,19 +611,27 @@ public final class LinkService extends Service {
 
  private void reloadProfile() {
   Profiles.Entry active = activeProfile;
-  if (destroyed || active == null || !Prefs.get(this).getBoolean("wanted", false)) return;
+  if (destroyed || halted || active == null || !Prefs.get(this).getBoolean("wanted", false)) return;
   Profiles.Entry next = backupActive ? Profiles.find(this, active.id) : Profiles.selected(this);
   if (next == null) {
    next = Profiles.selected(this);
    backupActive = false;
-   backupUsed = false;
+   failedRoutes.clear();
   }
   if (next == null) {
-   engineFailed("Сначала добавьте профиль");
+   activeProfile = null;
+   stopWithError("Сначала добавьте профиль");
    return;
   }
   if (active.id.equals(next.id) && active.link.equals(next.link)) {
    activeProfile = next;
+   Profiles.Entry selected = Profiles.selected(this);
+   if (backupActive && selected != null && selected.id.equals(next.id)) {
+    backupActive = false;
+    selectionGeneration++;
+    failedRoutes.clear();
+    if (recoveryTask != null) recoveryTask.cancel(false);
+   }
    notifyState();
    return;
   }
@@ -399,6 +641,10 @@ public final class LinkService extends Service {
  }
 
  private void closeEngine() {
+  if (recoveryTask != null) recoveryTask.cancel(false);
+  if (rotationTask != null) rotationTask.cancel(false);
+  LocalProxy proxy = local;
+  if (proxy != null) proxy.setRoute(null);
   if (monitorTask != null) monitorTask.cancel(false);
   if (retryTask != null) retryTask.cancel(false);
   if (engineRetryTask != null) engineRetryTask.cancel(false);
@@ -417,18 +663,38 @@ public final class LinkService extends Service {
  private Notification notification(String text){
   PendingIntent content=PendingIntent.getActivity(this,0,new Intent(this,MainActivity.class),PendingIntent.FLAG_IMMUTABLE);
   PendingIntent stop=PendingIntent.getService(this,1,new Intent(this,LinkService.class).setAction(STOP),PendingIntent.FLAG_IMMUTABLE);
-  return new Notification.Builder(this,"connection").setSmallIcon(R.drawable.ic_stat).setContentTitle("Волна").setContentText(text).setContentIntent(content).setOngoing(true).addAction(new Notification.Action.Builder(null,"Остановить",stop).build()).build();
+  Notification.Builder builder = new Notification.Builder(this, "connection").setSmallIcon(R.drawable.ic_stat)
+          .setContentTitle("Волна").setContentText(text).setContentIntent(content).setOngoing(true)
+          .setOnlyAlertOnce(true).setStyle(new Notification.BigTextStyle().bigText(text));
+  if (isRunning()) {
+   Intent open = new Intent().setClassName(this, getPackageName() + ".WidgetEntry").setAction(OPEN_TELEGRAM)
+           .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_CLEAR_TOP | Intent.FLAG_ACTIVITY_SINGLE_TOP);
+   PendingIntent telegram = PendingIntent.getActivity(this, 2, open, PendingIntent.FLAG_IMMUTABLE);
+   builder.addAction(new Notification.Action.Builder(null, "Открыть Telegram", telegram).build());
+  }
+  return builder.addAction(new Notification.Action.Builder(null, "Остановить", stop).build()).build();
  }
  private synchronized void notifyState(){
   if(destroyed)return;
   String text=stage.label + (backupActive && activeProfile != null ? " · " + activeProfile.name : "");
-  if(!text.equals(lastNotification)){getSystemService(NotificationManager.class).notify(1,notification(text));lastNotification=text;}
+  if (stage == ConnectionStage.WAITING) text += " · Нажмите «Открыть Telegram», чтобы применить прокси";
+  if (stage == ConnectionStage.ERROR && !error.isEmpty()) text += " · " + error;
+  String key = text + isRunning();
+  if (!key.equals(lastNotification)) {
+   getSystemService(NotificationManager.class).notify(1, notification(text));
+   lastNotification = key;
+  }
   VolnaWidget.refresh(this);
   signal();
  }
  public void onDestroy(){
   destroyed=true;
-  serial.execute(this::closeEngine);
+  serial.execute(() -> {
+   closeEngine();
+   LocalProxy proxy = local;
+   local = null;
+   if (proxy != null) proxy.close();
+  });
   unregisterReceiver(screenChanges);main.removeCallbacksAndMessages(null);
   if(cm!=null){try{cm.unregisterNetworkCallback(networkCallback);}catch(Exception ignored){}}
   if(preferences!=null)Prefs.get(this).unregisterOnSharedPreferenceChangeListener(preferences);

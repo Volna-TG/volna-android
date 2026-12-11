@@ -43,6 +43,7 @@ class ReleaseToolTest(unittest.TestCase):
         self.key_path.write_bytes(self.keystore)
         self.target = self.root / "volna-9.8.7.apk"
         self.write_apk(self.target, b"new")
+        self.apk_package = "app.volna.android"
         self.apk_version_name = "9.8.7"
         self.apk_version_code = 987
         self.apk_signer = self.cert.fingerprint(hashes.SHA256()).hex()
@@ -55,7 +56,7 @@ class ReleaseToolTest(unittest.TestCase):
 
     def android_tool_output(self, command, **_):
         if command == ("aapt2", "dump", "badging", str(self.target)):
-            return (f"package: name='app.volna' versionCode='{self.apk_version_code}' "
+            return (f"package: name='{self.apk_package}' versionCode='{self.apk_version_code}' "
                     f"versionName='{self.apk_version_name}' platformBuildVersionName='14'\n")
         if command == ("apksigner", "verify", "--print-certs", str(self.target)):
             return f"Signer #1 certificate SHA-256 digest: {self.apk_signer}\n"
@@ -85,6 +86,12 @@ class ReleaseToolTest(unittest.TestCase):
     def test_full_apk_release(self):
         self.assertEqual(self.publish()["patches"], {})
         self.assertEqual({path.name for path in self.output.iterdir()}, {"release.json"})
+
+    def test_rejects_legacy_application_id(self):
+        self.apk_package = "app.volna"
+        with self.assertRaisesRegex(ValueError, "target APK must have package"):
+            self.publish()
+        self.assertFalse((self.output / "release.json").exists())
 
     def test_rejects_wrong_apk_version(self):
         for version, code in (("9.8.6", 987), ("9.8.7", 986)):

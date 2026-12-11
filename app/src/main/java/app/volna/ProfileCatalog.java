@@ -88,11 +88,24 @@ final class ProfileCatalog {
                     .putString(CACHE, ProfileVault.seal(document.toString())).putLong(HIGHEST, next);
             if (activeDocument != null) editor.putString(PREVIOUS, ProfileVault.seal(activeDocument.toString()));
             clearRemovedBackup(context, editor, parsed);
-            if (!editor.commit()) throw new java.io.IOException("Не удалось сохранить каталог");
+            if (!commitCatalog(context, editor)) throw new java.io.IOException("Не удалось сохранить каталог");
             activate(document, parsed);
             LinkService.profilesChanged();
             return true;
         }
+    }
+
+    private static boolean commitCatalog(Context context, android.content.SharedPreferences.Editor editor) {
+        android.content.SharedPreferences prefs = Prefs.get(context);
+        android.content.SharedPreferences.Editor restore = prefs.edit()
+                .putString(CACHE, prefs.getString(CACHE, null))
+                .putString(PREVIOUS, prefs.getString(PREVIOUS, null))
+                .putString(Profiles.BACKUP_ID, prefs.getString(Profiles.BACKUP_ID, null));
+        if (prefs.contains(HIGHEST)) restore.putLong(HIGHEST, prefs.getLong(HIGHEST, -1));
+        else restore.remove(HIGHEST);
+        if (editor.commit()) return true;
+        restore.apply();
+        return false;
     }
 
     private static void clearRemovedBackup(Context context, android.content.SharedPreferences.Editor editor,
@@ -116,7 +129,7 @@ final class ProfileCatalog {
         android.content.SharedPreferences.Editor editor = Prefs.get(context).edit()
                 .putString(CACHE, saved).putLong(HIGHEST, highestRevision).remove(PREVIOUS);
         clearRemovedBackup(context, editor, parsed);
-        if (!editor.commit()) throw new java.io.IOException("Не удалось восстановить каталог");
+        if (!commitCatalog(context, editor)) throw new java.io.IOException("Не удалось восстановить каталог");
         activate(document, parsed);
         LinkService.profilesChanged();
         return true;

@@ -22,6 +22,12 @@ final class Updates {
     }
 
     static void changeSite(Context context, String value) throws Exception {
+        if (value.trim().isEmpty() && Endpoints.site().isEmpty()) {
+            synchronized (ProfileCatalog.class) {
+                Prefs.get(context).edit().remove("site_origin").remove("catalog_next").remove("update_last_check").apply();
+            }
+            return;
+        }
         java.net.URI origin = new java.net.URI(value.trim().isEmpty() ? Endpoints.site() : value.trim());
         String path = origin.getRawPath();
         if (!"https".equalsIgnoreCase(origin.getScheme()) || origin.getHost() == null ||
@@ -34,7 +40,7 @@ final class Updates {
         }
     }
 
-    private static final String DIRECTORY = "/updates/";
+    private static final String DIRECTORY = "/updates/stable/";
     private static final String MANIFEST = "release.json";
     private static final int MANIFEST_LIMIT = 64 * 1024;
     static final String APK_NAME = "volna-update.apk";
@@ -119,18 +125,27 @@ final class Updates {
         try {
             File rebuilt = File.createTempFile("build-", ".apk", directory);
             try {
-                if (patch == null) {
-                    try (OutputStream stream = new FileOutputStream(rebuilt)) {
-                        downloadFrom(release.origin, release.path, release.apkSize, release.apkSize, stream, progress);
-                    }
-                    progress.verifying();
-                } else {
+                boolean rebuiltFromPatch = false;
+                if (patch != null) try {
                     try (OutputStream stream = new FileOutputStream(patch)) {
                         downloadFrom(release.origin, release.path, release.patchSize, release.patchSize, stream, progress);
                     }
                     progress.verifying();
                     if (!release.patchHash.equals(hash(patch))) throw new IOException("Patch digest mismatch");
                     ApkPatch.apply(new File(context.getApplicationInfo().sourceDir), patch, rebuilt, release.apkSize);
+                    rebuiltFromPatch = release.apkHash.equals(hash(rebuilt));
+                } catch (InterruptedIOException cancelled) {
+                    if (Thread.currentThread().isInterrupted()) throw cancelled;
+                } catch (IOException invalidPatch) {
+                    // A missing or damaged patch can be replaced by the signed full APK.
+                }
+                if (!rebuiltFromPatch) {
+                    if (Thread.currentThread().isInterrupted()) throw new InterruptedIOException();
+                    try (OutputStream stream = new FileOutputStream(rebuilt)) {
+                        downloadFrom(release.origin, "/volna-" + release.version + ".apk",
+                                release.apkSize, release.apkSize, stream, progress);
+                    }
+                    progress.verifying();
                 }
                 if (!release.apkHash.equals(hash(rebuilt))) throw new IOException("APK digest mismatch");
                 PackageManager pm = context.getPackageManager();

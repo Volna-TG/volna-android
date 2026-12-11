@@ -82,7 +82,7 @@ public final class VolnaWidget extends AppWidgetProvider {
     profileLabel = canStop && service.isBackupActive() ? "Резерв · " + profile.name : profile.name;
    }
   }
-  boolean winter = WinterSnowKt.winterSeason() && Prefs.get(context).getBoolean("winter", true);
+  boolean winter = WinterSnowKt.winterEnabled(context);
   String state = stage + ":" + canStop + ":" + winter + ":" + configuration.uiMode + ":" + configuration.fontScale
           + ":" + widePortrait + ":" + wideLandscape + ":" + titlePortrait + ":" + titleLandscape + ":" + profileLabel;
   if (!force && state.equals(rendered.get(id))) return;

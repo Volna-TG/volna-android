@@ -8,12 +8,15 @@ import android.view.View
 import java.util.Calendar
 import kotlin.random.Random
 
-internal fun winterSeason(): Boolean {
+internal fun winterEnabled(context: Context): Boolean {
+    val preferences = Prefs.get(context)
+    if (!preferences.getBoolean("winter", true)) return false
+    if (preferences.getBoolean("winter_always", false)) return true
     val today = Calendar.getInstance()
     val month = today.get(Calendar.MONTH)
     val day = today.get(Calendar.DAY_OF_MONTH)
     return (month == Calendar.NOVEMBER && day >= 29) || month == Calendar.DECEMBER ||
-        (month == Calendar.JANUARY && day == 1)
+        month == Calendar.JANUARY || month == Calendar.FEBRUARY
 }
 
 internal class WinterSnow(context: Context, color: Int) : View(context) {
@@ -25,6 +28,7 @@ internal class WinterSnow(context: Context, color: Int) : View(context) {
             7f + random.nextFloat() * 10f)
     }
     private var appearingSince = 0L
+    private var elapsedVisible = 0L
     private var enabled = false
 
     private class Flake(val x: Float, val phase: Float, val radius: Float, val speed: Float)
@@ -36,24 +40,32 @@ internal class WinterSnow(context: Context, color: Int) : View(context) {
     fun setPlaying(play: Boolean) {
         if (enabled == play) return
         enabled = play
-        if (play && appearingSince == 0L) appearingSince = SystemClock.uptimeMillis()
+        if (!play) pauseClock()
         invalidate()
     }
 
     override fun onWindowFocusChanged(hasWindowFocus: Boolean) {
         super.onWindowFocusChanged(hasWindowFocus)
+        if (!hasWindowFocus) pauseClock()
         invalidate()
     }
 
     override fun onWindowVisibilityChanged(visibility: Int) {
         super.onWindowVisibilityChanged(visibility)
-        if (visibility == VISIBLE) invalidate()
+        if (visibility == VISIBLE) invalidate() else pauseClock()
+    }
+
+    private fun pauseClock() {
+        if (appearingSince != 0L) elapsedVisible += SystemClock.uptimeMillis() - appearingSince
+        appearingSince = 0
     }
 
     override fun onDraw(canvas: Canvas) {
         super.onDraw(canvas)
         if (!enabled || !hasWindowFocus() || windowVisibility != VISIBLE || width == 0 || height == 0) return
-        val elapsed = SystemClock.uptimeMillis() - appearingSince
+        val now = SystemClock.uptimeMillis()
+        if (appearingSince == 0L) appearingSince = now
+        val elapsed = elapsedVisible + now - appearingSince
         if (elapsed >= 12_000L) return
         val seconds = elapsed / 1000f
         val fade = minOf(1f, elapsed / 650f, (12_000L - elapsed) / 1700f)

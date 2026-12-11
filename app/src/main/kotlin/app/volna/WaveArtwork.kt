@@ -41,6 +41,8 @@ internal class WaveArtwork(context: Context) : View(context) {
     private val ridge = Path()
     private val silhouette = Path()
     private val contour = Path()
+    private val contourSurfaces = FloatArray(49)
+    private val auroraSamples = FloatArray(73)
     private val ribbon = Path()
     private val ribbonOutline = Path()
     private val density = resources.displayMetrics.density
@@ -153,13 +155,14 @@ internal class WaveArtwork(context: Context) : View(context) {
             for (step in 0..72) {
                 val x = step / 72f
                 val y = auroraY(x, band, travel)
+                auroraSamples[step] = y
                 if (step == 0) ribbon.moveTo(0f, y) else ribbon.lineTo(x * widthPx, y)
             }
             ribbonOutline.set(ribbon)
             for (step in 72 downTo 0) {
                 val x = step / 72f
                 val thickness = sine(x * 0.5f) * amplitudeScale * (0.094f - band * 0.016f)
-                ribbonOutline.lineTo(x * widthPx, auroraY(x, band, travel) - thickness)
+                ribbonOutline.lineTo(x * widthPx, auroraSamples[step] - thickness)
             }
             ribbonOutline.close()
             paint.style = Paint.Style.FILL
@@ -248,12 +251,16 @@ internal class WaveArtwork(context: Context) : View(context) {
             drawCrestLight(canvas, swell, rise, drift)
             paint.shader = shiningEdges[index]
         }
+        for (step in 0..48) {
+            val x = 0.08f + step / 48f * 0.94f
+            contourSurfaces[step] = surface(swell, x, rise, drift)
+        }
         for (strand in 1..3) {
             contour.rewind()
             for (step in 0..48) {
                 val x = 0.08f + step / 48f * 0.94f
                 val distance = (0.014f + strand * 0.011f) * (1f + 0.4f * sine(x * 0.9f + strand * 0.12f))
-                val y = surface(swell, x, rise, drift) + distance * amplitudeScale
+                val y = contourSurfaces[step] + distance * amplitudeScale
                 if (step == 0) contour.moveTo(x * widthPx, y) else contour.lineTo(x * widthPx, y)
             }
             paint.strokeWidth = density * 0.7f

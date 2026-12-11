@@ -46,11 +46,20 @@ public final class Profiles {
         }
     }
 
+    private static String cachedValue;
+    private static List<Entry> cachedEntries;
+
     private static List<Entry> load(Context context) throws Exception {
         SharedPreferences prefs = Prefs.get(context);
         String saved = prefs.getString(KEY, null);
         if (saved == null) return new ArrayList<>();
-        if (saved.startsWith(ProfileVault.PREFIX)) return decode(ProfileVault.open(saved));
+        if (saved.equals(cachedValue) && cachedEntries != null) return new ArrayList<>(cachedEntries);
+        if (saved.startsWith(ProfileVault.PREFIX)) {
+            List<Entry> decoded = decode(ProfileVault.open(saved));
+            cachedValue = saved;
+            cachedEntries = new ArrayList<>(decoded);
+            return decoded;
+        }
 
         List<Entry> entries = decode(saved);
         try {
@@ -117,8 +126,10 @@ public final class Profiles {
         else if (find(context, id) != null) editor.putString(BACKUP_ID, id).apply();
     }
 
-    public static synchronized void select(Context context, String id) {
+    public static synchronized boolean select(Context context, String id) {
+        if (find(context, id) == null) return false;
         Prefs.get(context).edit().putString(SELECTED_ID, id).remove("last_error").apply();
+        return true;
     }
 
     private static String encode(List<Entry> entries) throws Exception {
