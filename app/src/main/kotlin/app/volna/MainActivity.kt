@@ -28,10 +28,13 @@ class MainActivity : Activity() {
     private lateinit var pageScroll: ScrollView
     private lateinit var root: LinearLayout
     private lateinit var content: LinearLayout
-    private lateinit var font: Typeface
+    private val weights = android.util.SparseArray<Typeface>()
+    private var lesson: Lesson? = null
+    private var lessonDialog: Dialog? = null
+    private var snowClock = WinterSnow.Clock()
     private var page = 0
     private var visible = false
-    private var handedOffToTelegram = false
+    private var releaseWhenIdle = false
     private var winterSnow: WinterSnow? = null
     private var openingTelegram = false
     private var telegramDeadline = 0L
@@ -53,16 +56,18 @@ class MainActivity : Activity() {
     private var errorAction: TextView? = null
     private var selectedRoute: TextView? = null
     private var telegramButton: LinearLayout? = null
-    private val connectionChanged = Runnable {
-        handler.post {
-            if (visible) {
-                updateConnection()
-                if (openingTelegram && LinkService.live?.isRunning() == true) {
-                    cancelTelegramWait()
-                    launchTelegram()
-                }
+    private val renderConnection = Runnable {
+        if (visible) {
+            updateConnection()
+            if (openingTelegram && LinkService.live?.isRunning() == true) {
+                cancelTelegramWait()
+                launchTelegram()
             }
         }
+    }
+    private val connectionChanged = Runnable {
+        handler.removeCallbacks(renderConnection)
+        handler.post(renderConnection)
     }
     private val telegramTimeout = Runnable {
         if (!visible) return@Runnable
@@ -84,7 +89,6 @@ class MainActivity : Activity() {
         openUpdateFromNotice = intent.action == UpdateCheckJob.OPEN_UPDATE || state?.getBoolean("open_update") == true
         if (intent.action == UpdateCheckJob.OPEN_UPDATE) intent.action = null
         UpdateCheckJob.schedule(this)
-        font = Typeface.create("sans-serif", Typeface.NORMAL)
         telegramDeadline = state?.getLong("telegram_deadline") ?: 0L
         openingTelegram = telegramDeadline > SystemClock.uptimeMillis()
         pendingInstall = state?.getBoolean("pending_install") == true
@@ -99,12 +103,16 @@ class MainActivity : Activity() {
         setContentView(screen)
         applyPalette()
         render()
+        if (!showConnection && !openTelegramFromWidget && !openUpdateFromNotice && state?.containsKey("guide_index") == true) {
+            showLesson(Lesson(state.getBoolean("guide_import"), state.getInt("guide_index")))
+        }
         if (state == null && !showConnection && Prefs.get(this).getBoolean("open_start", false) && LinkService.live == null) startConnection()
     }
 
     override fun onResume() {
         super.onResume()
         visible = true
+        releaseWhenIdle = false
         winterSnow?.setPlaying(motionEnabled())
         LinkService.addListener(connectionChanged)
         if (catalogUiDirty) {
@@ -162,6 +170,7 @@ class MainActivity : Activity() {
         visible = false
         winterSnow?.setPlaying(false)
         handler.removeCallbacks(telegramTimeout)
+        handler.removeCallbacks(renderConnection)
         updateWave?.end()
         screenAnimation?.end()
         powerIcon?.let { image ->
@@ -179,23 +188,27 @@ class MainActivity : Activity() {
         super.onConfigurationChanged(newConfig)
         applyPalette()
         refreshPage()
+        val current = lesson
+        if (current != null && lessonDialog?.isShowing == true) showLesson(current)
+        else activeDialog?.window?.setLayout(dialogWidth(), ViewGroup.LayoutParams.WRAP_CONTENT)
     }
 
     override fun onTrimMemory(level: Int) {
         super.onTrimMemory(level)
-        if (level >= ComponentCallbacks2.TRIM_MEMORY_UI_HIDDEN) releaseHiddenScreen()
-    }
-
-    override fun onStop() {
-        super.onStop()
-        if (handedOffToTelegram) {
-            handedOffToTelegram = false
+        if (!visible && level >= ComponentCallbacks2.TRIM_MEMORY_UI_HIDDEN) {
+            releaseWhenIdle = true
             releaseHiddenScreen()
         }
     }
 
+    override fun onStop() {
+        super.onStop()
+        releaseHiddenScreen()
+    }
+
     private fun releaseHiddenScreen() {
-        if (!visible && page == 0 &&
+        if (releaseWhenIdle && !visible && page == 0 && !isFinishing && !isDestroyed &&
+            deferredRelease == null && !openUpdateFromNotice &&
             activeDialog == null && !isChangingConfigurations && !openingTelegram &&
             !importingProfiles && !updateBusy && !pendingInstall && !readyToInstall &&
             !catalogBusy && LinkService.live?.isRunning() == true) finish()
@@ -213,6 +226,10 @@ class MainActivity : Activity() {
 
     override fun onSaveInstanceState(out: Bundle) {
         out.putInt("page", page)
+        if (lessonDialog?.isShowing == true) lesson?.let {
+            out.putBoolean("guide_import", it.importing)
+            out.putInt("guide_index", it.index)
+        }
         out.putLong("telegram_deadline", telegramDeadline)
         out.putBoolean("open_update", openUpdateFromNotice)
         out.putBoolean("pending_install", pendingInstall)
@@ -259,8 +276,10 @@ class MainActivity : Activity() {
     private fun column() = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
     private fun row() = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL }
     private fun text(value: String, size: Float = 15f, textColor: Int = ink, weight: Int = 400) = TextView(this).apply {
-        this.text = value; setTextSize(size); setTextColor(textColor); typeface = font
-        setFontVariationSettings("'wght' $weight"); includeFontPadding = false
+        this.text = value; setTextSize(size); setTextColor(textColor)
+        typeface = weights[weight] ?: (if (Build.VERSION.SDK_INT >= 28) Typeface.create(Typeface.DEFAULT, weight, false)
+            else if (weight >= 600) Typeface.DEFAULT_BOLD else Typeface.DEFAULT).also { weights.put(weight, it) }
+        includeFontPadding = false
         setLineSpacing(dp(3).toFloat(), 1f)
     }
     private fun add(parent: LinearLayout, child: View, params: LinearLayout.LayoutParams = lp()) { parent.addView(child, params) }
@@ -328,9 +347,16 @@ class MainActivity : Activity() {
         errorAction = null
         telegramButton = null
         root = column().apply { setBackgroundColor(this@MainActivity.background) }
-        val header = row().apply { setPadding(dp(24), dp(12), dp(20), dp(6)) }
-        val brand = row()
         val winter = winterEnabled(this)
+        winterSnow?.setPlaying(false)
+        winterSnow = if (winter && page == 0 && !snowClock.finished && motionEnabled())
+            WinterSnow(this, accent, snowClock) else null
+        val header = (winterSnow ?: row()).apply {
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(dp(24), dp(12), dp(20), dp(6))
+        }
+        winterSnow?.setPlaying(visible)
+        val brand = row().apply { minimumHeight = dp(56) }
         val mark = FrameLayout(this)
         mark.addView(icon(R.drawable.ic_wave, accent, 28), FrameLayout.LayoutParams(dp(28), dp(28), Gravity.CENTER))
         if (winter) {
@@ -341,27 +367,20 @@ class MainActivity : Activity() {
             mark.addView(hat, FrameLayout.LayoutParams(dp(22), dp(22), Gravity.TOP or Gravity.START))
         }
         add(brand, mark, lp(dp(30), dp(44)))
-        val brandName = text("Волна", 26f, ink, 650)
+        val brandName = text("Волна", 26f, ink, 650).apply {
+            maxLines = 1
+            ellipsize = android.text.TextUtils.TruncateAt.END
+        }
         val brandLp = lp(-2, -2).apply { leftMargin = dp(10) }; add(brand, brandName, brandLp)
         brand.contentDescription = "Волна"
         brandName.importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
         brand.isFocusable = true
         brand.isSoundEffectsEnabled = false
         brand.setOnClickListener { onBrandTap() }
-        add(header, brand, lp(-2, dp(56)))
-        add(header, View(this), lp(0, 1).apply { weight = 1f })
+        add(header, brand, lp(0, -2).apply { weight = 1f })
         val headerAction = iconButton(if (page == 0) R.drawable.ic_settings_2 else R.drawable.ic_x, if (page == 0) "Настройки" else "Закрыть настройки") { navigate(1 - page) }
         add(header, headerAction, lp(dp(48), dp(48)))
-        winterSnow?.setPlaying(false)
-        winterSnow = if (winter && page == 0) WinterSnow(this, accent) else null
-        val snow = winterSnow
-        if (snow != null) {
-            val decoratedHeader = FrameLayout(this)
-            decoratedHeader.addView(snow, FrameLayout.LayoutParams(-1, -1))
-            decoratedHeader.addView(header, FrameLayout.LayoutParams(-1, -2))
-            add(root, decoratedHeader, lp(-1, dp(74)))
-            snow.setPlaying(visible && motionEnabled())
-        } else add(root, header)
+        add(root, header)
         val scroll = ScrollView(this).apply { isVerticalScrollBarEnabled = false; isFillViewport = true; clipToPadding = true }
         content = column().apply { setPadding(dp(24), dp(10), dp(24), dp(28)) }
         pageScroll = scroll
@@ -371,15 +390,15 @@ class MainActivity : Activity() {
         val bottom = row().apply { setBackgroundColor(surface); setPadding(dp(16), dp(10), dp(16), dp(12)) }
         for (index in 0..1) {
             val item = column().apply {
-                gravity = Gravity.CENTER; setPadding(0, dp(8), 0, dp(8)); background = ripple(if (index == page) tint else surface, 16)
+                minimumHeight = dp(62); gravity = Gravity.CENTER; setPadding(0, dp(8), 0, dp(8)); background = ripple(if (index == page) tint else surface, 16)
                 contentDescription = if (index == 0) "Подключение" else "Настройки"
                 id = 3000 + index
             }
             add(item, icon(if (index == 0) R.drawable.ic_link else R.drawable.ic_sliders_horizontal, if (index == page) accent else muted, 22), lp(dp(22), dp(22)))
-            space(item, 5); add(item, text(if (index == 0) "Подключение" else "Настройки", 12f, if (index == page) accent else muted, if (index == page) 600 else 450), lp(-2, -2))
+            space(item, 5); add(item, text(if (index == 0) "Подключение" else "Настройки", 12f, if (index == page) accent else muted, if (index == page) 600 else 450).apply { gravity = Gravity.CENTER }, lp(-2, -2))
             item.isSelected = index == page
             respond(item) { navigate(index) }
-            add(bottom, item, lp(0, dp(62)).apply { weight = 1f; if (index == 0) rightMargin = dp(10) })
+            add(bottom, item, lp(0, -2).apply { weight = 1f; if (index == 0) rightMargin = dp(10) })
         }
         add(root, View(this).apply { setBackgroundColor(line) }, lp(-1, dp(1)))
         add(root, bottom)
@@ -401,14 +420,15 @@ class MainActivity : Activity() {
             next.alpha = 0f
             next.translationX = distance
         }
+        val clip = if (revealTheme) android.graphics.Rect(0, 0, width, revealHeight) else null
         screenAnimation = ValueAnimator.ofFloat(0f, 1f).apply {
             duration = if (revealTheme) 380L else 270L
             interpolator = easing
             addUpdateListener {
-                val progress = it.animatedValue as Float
-                if (revealTheme) {
-                    val top = ((1f - progress) * revealHeight).roundToInt()
-                    next.clipBounds = android.graphics.Rect(0, top, width, revealHeight)
+                val progress = it.animatedFraction
+                if (clip != null) {
+                    clip.top = ((1f - progress) * revealHeight).roundToInt()
+                    next.clipBounds = clip
                 } else {
                     next.alpha = progress
                     next.translationX = (1f - progress) * distance
@@ -452,8 +472,14 @@ class MainActivity : Activity() {
         actionButton!!.addView(powerIcon, FrameLayout.LayoutParams(dp(48), dp(48), Gravity.CENTER))
         respond(actionButton!!) { if (LinkService.live == null) startConnection() else stopConnection() }
         add(hero, actionButton!!, lp(dp(112), dp(112)))
-        space(hero, 12); actionLabel = text("Подключиться", 15f, accent, 650).apply { gravity = Gravity.CENTER }
-        add(hero, actionLabel!!); space(hero, 10)
+        actionLabel = text("Подключиться", 15f, accent, 650).apply {
+            gravity = Gravity.CENTER
+            minHeight = dp(48)
+            setPadding(dp(12), dp(6), dp(12), dp(6))
+            importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
+            setOnClickListener { actionButton?.performClick() }
+        }
+        add(hero, actionLabel!!, lp(-2, -2))
         errorAction = text("Переподключиться", 14f, accent, 550).apply {
             gravity = Gravity.CENTER; setPadding(dp(16), dp(12), dp(16), dp(12)); background = ripple(this@MainActivity.background, 12); visibility = View.GONE
             respond(this) { startConnection(true) }
@@ -467,13 +493,14 @@ class MainActivity : Activity() {
         add(route, routeTexts, lp(0, -2).apply { weight = 1f; leftMargin = dp(12) })
         route.addView(icon(R.drawable.ic_chevron_right, muted, 20)); respond(route) { chooseRoute() }; add(content, route)
         space(content, 12)
-        telegramButton = row().apply { gravity = Gravity.CENTER; setPadding(dp(16), dp(17), dp(16), dp(17)); background = ripple(if (dark) color("#3468CE") else color("#285CE8"), 18); id = 1002; contentDescription = "Открыть Telegram" }
+        telegramButton = row().apply { minimumHeight = dp(58); gravity = Gravity.CENTER; setPadding(dp(16), dp(17), dp(16), dp(17)); background = ripple(if (dark) color("#3468CE") else color("#285CE8"), 18); id = 1002; contentDescription = "Открыть Telegram" }
         telegramButton!!.addView(icon(R.drawable.ic_send, Color.WHITE, 20))
-        add(telegramButton!!, text("Открыть Telegram", 15f, Color.WHITE, 600), lp(-2, -2).apply { leftMargin = dp(10) })
-        respond(telegramButton!!) { openTelegram() }; add(content, telegramButton!!, lp(-1, dp(58)))
+        add(telegramButton!!, text("Открыть Telegram", 15f, Color.WHITE, 600).apply { gravity = Gravity.CENTER }, lp(-2, -2).apply { leftMargin = dp(10) })
+        respond(telegramButton!!) { openTelegram() }; add(content, telegramButton!!)
         space(content, 16)
         add(content, modalButton("Как пользоваться Волной", run = ::openHelp))
         add(content, text("Telegram проекта", 13f, accent, 550).apply {
+            minHeight = dp(48)
             gravity = Gravity.CENTER; setPadding(dp(10), dp(10), dp(10), dp(10))
             background = ripple(this@MainActivity.background, 12); respond(this) { openProjectTelegram() }
         })
@@ -487,6 +514,11 @@ class MainActivity : Activity() {
         var validate: (() -> Boolean)? = null
     }
 
+    private fun wideLesson() = resources.configuration.screenWidthDp >= 540 &&
+        resources.configuration.screenHeightDp < 520
+
+    private fun dialogWidth() = minOf(dp(440), resources.displayMetrics.widthPixels - dp(32))
+
     private fun modal(
         title: String,
         message: String? = null,
@@ -494,10 +526,17 @@ class MainActivity : Activity() {
         secondary: ModalAction? = null,
         dismissible: Boolean = true,
         onDismiss: (() -> Unit)? = null,
+        guideFooter: View? = null,
+        back: (() -> Unit)? = null,
         body: (LinearLayout, Dialog) -> Unit = { _, _ -> }
     ): Dialog {
         activeDialog?.dismiss()
-        val modal = Dialog(this, dialogStyle())
+        val modal = object : Dialog(this, dialogStyle()) {
+            @Suppress("DEPRECATION", "OVERRIDE_DEPRECATION")
+            override fun onBackPressed() {
+                if (back != null) back() else super.onBackPressed()
+            }
+        }
         val panel = column().apply {
             background = shape(surface, 24, line)
             clipToOutline = true
@@ -521,7 +560,11 @@ class MainActivity : Activity() {
             overScrollMode = View.OVER_SCROLL_IF_CONTENT_SCROLLS
             addView(contents)
         }
-        add(panel, scroller, lp(-1, -2).apply { weight = 1f })
+        add(panel, scroller, lp(-1, if (guideFooter == null) -2 else 0).apply { weight = 1f })
+        if (guideFooter != null) {
+            space(panel, 8)
+            add(panel, guideFooter)
+        }
         if (secondary != null || primary != null) {
             space(panel, 14)
             for (action in listOfNotNull(primary, secondary)) {
@@ -552,9 +595,14 @@ class MainActivity : Activity() {
             setSoftInputMode(keyboardMode)
         }
         modal.show()
+        val wide = guideFooter != null && wideLesson()
         modal.window?.setLayout(
-            minOf(dp(440), resources.displayMetrics.widthPixels - dp(32)),
-            ViewGroup.LayoutParams.WRAP_CONTENT
+            if (wide) minOf(dp(760), resources.displayMetrics.widthPixels - dp(24)) else dialogWidth(),
+            when {
+                wide -> minOf(dp(360), resources.displayMetrics.heightPixels - dp(36))
+                guideFooter != null -> minOf(dp(516), resources.displayMetrics.heightPixels - dp(48))
+                else -> ViewGroup.LayoutParams.WRAP_CONTENT
+            }
         )
         panel.requestFocus()
         return modal
@@ -834,21 +882,33 @@ class MainActivity : Activity() {
             setOnCheckedChangeListener { _, checked ->
                 Prefs.get(this@MainActivity).edit().putBoolean(key, checked).apply()
                 when (key) {
-                    "motion" -> winterSnow?.setPlaying(visible && motionEnabled())
-                    "winter" -> {
-                        VolnaWidget.refresh(this@MainActivity)
-                        refreshPage()
-                    }
+                    "motion" -> if (checked) snowClock = WinterSnow.Clock()
                 }
             }
         }
+        switch.importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
+        switch.isFocusable = false
         item.addView(switch)
+        item.contentDescription = "$title. $hint"
+        item.background = ripple(surface, 16)
+        item.isFocusable = true
+        item.setOnClickListener { switch.toggle() }
+        item.accessibilityDelegate = object : View.AccessibilityDelegate() {
+            override fun onInitializeAccessibilityNodeInfo(host: View, info: android.view.accessibility.AccessibilityNodeInfo) {
+                super.onInitializeAccessibilityNodeInfo(host, info)
+                info.className = Switch::class.java.name
+                info.isCheckable = true
+                info.isChecked = switch.isChecked
+            }
+        }
     }
     private fun Switch.buttonTintListCompat() {
         thumbTintList = ColorStateList(arrayOf(intArrayOf(android.R.attr.state_checked), intArrayOf()), intArrayOf(accent, muted))
         trackTintList = ColorStateList(arrayOf(intArrayOf(android.R.attr.state_checked), intArrayOf()), intArrayOf(tint, line))
     }
-    private val updateWorker = java.util.concurrent.Executors.newSingleThreadExecutor()
+    private val updateWorker = java.util.concurrent.ThreadPoolExecutor(
+        1, 1, 10L, java.util.concurrent.TimeUnit.SECONDS, java.util.concurrent.LinkedBlockingQueue()
+    ).apply { allowCoreThreadTimeOut(true) }
     private var updateBusy = false
     private var pendingInstall = false
     private var readyToInstall = false
@@ -916,7 +976,10 @@ class MainActivity : Activity() {
                         if (LinkService.live == null) VolnaWidget.refresh(app)
                     }
                 }
-                if (!visible) return@runOnUiThread
+                if (!visible) {
+                    releaseHiddenScreen()
+                    return@runOnUiThread
+                }
                 if (manual) toast(result.fold(
                     { if (it) "Профили обновлены" else "Установлены актуальные профили" },
                     { "Каталог недоступен. Сохранённые профили доступны." }))
@@ -995,6 +1058,8 @@ class MainActivity : Activity() {
         val now = System.currentTimeMillis()
         val last = prefs.getLong("update_last_check", 0)
         if (now >= last && now - last < 12 * 60 * 60 * 1000L) return
+        val retry = prefs.getLong("update_retry_after", 0)
+        if (retry - now in 1..900_000L && prefs.getString("update_retry_site", null) == Updates.site(this)) return
         checkUpdates(false)
     }
 
@@ -1027,10 +1092,16 @@ class MainActivity : Activity() {
                 if (origin != Updates.site(app)) return@runOnUiThread
                 result.onSuccess { release ->
                     deferredRelease = release?.takeIf { it.origin == origin }
-                    Prefs.get(app).edit()
+                    Prefs.get(app).edit().remove("update_retry_after").remove("update_retry_site")
                         .putLong("update_last_check", System.currentTimeMillis()).apply()
+                }.onFailure {
+                    Prefs.get(app).edit().putString("update_retry_site", origin)
+                        .putLong("update_retry_after", System.currentTimeMillis() + 900_000L).apply()
                 }
-                if (!visible) return@runOnUiThread
+                if (!visible) {
+                    releaseHiddenScreen()
+                    return@runOnUiThread
+                }
                 if (openUpdateFromNotice) {
                     showRequestedUpdate()
                     return@runOnUiThread
@@ -1179,7 +1250,7 @@ class MainActivity : Activity() {
     }
 
     private fun settingsPage() {
-        add(content, text("Настройки", 30f, ink, 650)); space(content, 4)
+        add(content, text("Настройки", 30f, ink, 650)); space(content, 14)
 
         add(content, modalButton("Как пользоваться Волной", run = ::openHelp))
         val appearance = section("Внешний вид")
@@ -1195,6 +1266,7 @@ class MainActivity : Activity() {
         val winterModes = listOf("Зимой", "Весь год", "Выключено")
         settingRow(appearance, R.drawable.ic_winter_hat, "Снежинки", winterModes[winterMode]) {
             choices("Снежинки", winterModes, winterMode) { index ->
+                if (index != winterMode) snowClock = WinterSnow.Clock()
                 winterPrefs.edit().putBoolean("winter", index != 2)
                     .putBoolean("winter_always", index == 1).apply()
                 refreshPage()
@@ -1295,52 +1367,256 @@ class MainActivity : Activity() {
     private fun openHelp() {
         val topics = listOf("Подключить Telegram", "Добавить профиль", "Связь ночью и разрешения",
             "Сменить пароль прокси", "Установить обновление", "Как работает резерв")
-        choices("Как пользоваться Волной", topics, null) { topic ->
-            when (topic) {
-                0 -> showLesson(false, 0)
-                1 -> showLesson(true, 0)
-                2 -> modal(topics[topic], "Когда Telegram закрыт, прокси продолжает работать. Если Android отзывает разрешения, откройте карточку «Волны» и проверьте пункт «Приостанавливать работу, если не используется». Уведомления о сообщениях включаются отдельно в самом Telegram.",
-                    ModalAction("Настройки батареи", ::showBatterySettings), ModalAction("К темам", ::openHelp))
-                3 -> showPassword()
-                4 -> modal(topics[topic], "В настройках нажмите «Проверить обновления». Для установки через «Волну» Android может попросить разрешение «Установка неизвестных приложений». Разрешите для «Волны», вернитесь и подтвердите установку. Для обычной работы прокси это разрешение не требуется.",
-                    ModalAction("Проверить обновления") { checkUpdates(true) }, ModalAction("К темам", ::openHelp))
-                5 -> modal(topics[topic], "Выберите запасной профиль в настройках. После двух сбоев Волна попробует резерв. Через 5 минут она проверит основной маршрут. При повторных неудачах интервал вырастет до 20 минут.",
-                    ModalAction("Выбрать запасной профиль", ::chooseBackup), ModalAction("К темам", ::openHelp))
+        modal("Помощь") { body, dialog ->
+            add(body, text("Нажимайте на кнопки в примере. Уроки не меняют настройки и не отправляют сообщения.", 14f, muted))
+            val icons = intArrayOf(R.drawable.ic_send, R.drawable.ic_link, R.drawable.ic_battery,
+                R.drawable.ic_shield_check, R.drawable.ic_refresh_cw, R.drawable.ic_wifi)
+            topics.forEachIndexed { topic, label ->
+                if (topic == 2) {
+                    space(body, 18)
+                    add(body, text("Частые вопросы", 16f, ink, 600))
+                }
+                if (topic < 2) space(body, 10) else if (topic > 2) divider(body)
+                val hint = when (topic) {
+                    0 -> "Интерактивный урок · 6 шагов"
+                    1 -> "Интерактивный урок · 3 шага"
+                    else -> null
+                }
+                val item = settingRow(body, icons[topic], label, hint) {
+                    dialog.dismiss()
+                    when (topic) {
+                        0, 1 -> showLesson(Lesson(topic == 1))
+                        2 -> modal(topics[topic], "Когда Telegram закрыт, прокси продолжает работать. Если Android отзывает разрешения, откройте карточку «Волны» и проверьте пункт «Приостанавливать работу, если не используется». Уведомления о сообщениях включаются отдельно в самом Telegram.",
+                            ModalAction("Настройки батареи", ::showBatterySettings), ModalAction("К темам", ::openHelp))
+                        3 -> showPassword()
+                        4 -> modal(topics[topic], "В настройках нажмите «Проверить обновления». Для установки через «Волну» Android может попросить разрешение «Установка неизвестных приложений». Разрешите для «Волны», вернитесь и подтвердите установку. Для обычной работы прокси это разрешение не требуется.",
+                            ModalAction("Проверить обновления") { checkUpdates(true) }, ModalAction("К темам", ::openHelp))
+                        5 -> modal(topics[topic], "Выберите запасной профиль в настройках. После двух сбоев Волна попробует резерв. Через 5 минут она проверит основной маршрут. При повторных неудачах интервал вырастет до 20 минут.",
+                            ModalAction("Выбрать запасной профиль", ::chooseBackup), ModalAction("К темам", ::openHelp))
+                    }
+                }
+                if (topic < 2) item.background = ripple(tint, 16)
             }
         }
     }
 
-    private data class Step(val screen: String, val detail: String, val target: String, val hint: String,
-        val preview: GuidePreview.Style = GuidePreview.Style.ACTION)
-
-    private fun showLesson(importing: Boolean, index: Int) {
-        val steps = if (importing) listOf(
-            Step("Волна", "Подключение", "Профиль", "На главном экране откройте карточку выбранного профиля."),
-            Step("Волна · Профили", "Список профилей", "Добавить профиль", "Откройте поле для ссылки."),
-            Step("Волна · Импорт профилей", "https://example.org/sub", "Импортировать", "Вставьте свою HTTPS-подписку или ключ VLESS / Hysteria 2. Здесь показан пример.")
-        ) else listOf(
-            Step("Волна", "Профиль выбран", "Подключиться", "Нажмите кнопку питания на главном экране.", GuidePreview.Style.POWER),
-            Step("Волна", "Прокси запущен", "Открыть Telegram", "Эта кнопка передаст адрес и пароль в Telegram."),
-            Step("Telegram · Прокси SOCKS5", "Сервер   127.0.0.1", "Подключить прокси", "Подтвердите подключение в Telegram. Если прокси уже добавлен, этот шаг можно пропустить."),
-            Step("Telegram · Пример личного чата", "Привет!", "➤  Отправить", "В этом примере нажмите стрелку отправки.", GuidePreview.Style.COMPOSE),
-            Step("Telegram · Пример личного чата", "Привет!   ✓", "Показать прочтение", "Одна галочка означает, что сообщение дошло до облака Telegram.", GuidePreview.Style.MESSAGE),
-            Step("Telegram · Пример личного чата", "Привет!   ✓✓", "Завершить", "Две галочки означают, что собеседник открыл переписку и прочитал сообщение.", GuidePreview.Style.MESSAGE)
-        )
-        val step = steps[index]
-        val next = {
-            if (index < steps.lastIndex) showLesson(importing, index + 1)
-            else modal("Урок пройден", primary = if (importing) ModalAction("Добавить свой профиль", ::importProfiles)
-                else ModalAction("Открыть Telegram", ::openTelegram), secondary = ModalAction("К темам", ::openHelp))
-            Unit
+    private fun showLesson(flow: Lesson) {
+        lesson = flow
+        val footer = row()
+        lateinit var dialog: Dialog
+        lateinit var show: () -> Unit
+        fun move(forward: Boolean) {
+            if (!dialog.isShowing || lessonDialog !== dialog) return
+            if (flow.move(forward)) show()
+            else if (!forward) openHelp()
+            else modal("Тренировка завершена",
+                if (flow.importing) "Теперь можно добавить свой профиль." else "Теперь можно подключить Telegram. Учебное сообщение осталось в примере.",
+                primary = if (flow.importing) ModalAction("Добавить свой профиль", ::importProfiles)
+                    else ModalAction("Открыть Telegram", ::openTelegram),
+                secondary = ModalAction("К темам", ::openHelp))
         }
-        modal("Шаг ${index + 1} из ${steps.size}", step.hint,
-            secondary = ModalAction(if (index == 0) "К темам" else "Назад") {
-                if (index == 0) openHelp() else showLesson(importing, index - 1)
+        val prev = modalButton("К темам") { move(false) }
+        val next = modalButton("Далее", true) { move(true) }
+        add(footer, prev, lp(0, -2).apply { weight = 1f; rightMargin = dp(8) })
+        add(footer, next, lp(0, -2).apply { weight = 1f })
+        dialog = modal(if (flow.importing) "Свой профиль" else "Подключение",
+            guideFooter = footer, back = { move(false) }, onDismiss = {
+                if (lessonDialog === dialog) {
+                    lessonDialog = null
+                    lesson = null
+                }
             }) { body, _ ->
-            space(body, 12)
-            add(body, GuidePreview(this, step.screen, step.detail, step.target, step.preview, color("#285CE8"), ink, tint,
-                ::motionEnabled, importing && index == 2 || !importing && index == 3, next))
+            val wide = wideLesson()
+            val details = if (wide) column() else body
+            val segments = row()
+            repeat(flow.size) { i ->
+                add(segments, View(this), lp(0, dp(4)).apply { weight = 1f; if (i > 0) leftMargin = dp(5) })
+            }
+            add(details, segments)
+            val toolbar = row()
+            val progress = text("", 13f, accent, 600).apply {
+                minHeight = dp(44)
+                gravity = Gravity.CENTER_VERTICAL
+            }
+            add(toolbar, progress, lp(0, -2).apply { weight = 1f })
+            val replay = text("Повторить", 13f, accent, 550).apply {
+                minHeight = dp(48)
+                gravity = Gravity.CENTER
+                setPadding(dp(6), 0, dp(6), 0)
+                background = ripple(surface, 12)
+                setCompoundDrawablesRelativeWithIntrinsicBounds(getDrawable(R.drawable.ic_refresh_cw)?.mutate()?.apply {
+                    setTint(accent)
+                }, null, null, null)
+                compoundDrawablePadding = dp(5)
+            }
+            add(toolbar, replay, lp(-2, -2))
+            add(details, toolbar)
+            val title = text("", 19f, ink, 650).apply {
+                accessibilityLiveRegion = View.ACCESSIBILITY_LIVE_REGION_POLITE
+            }
+            val hint = text("", 15f, muted)
+            add(details, title)
+            val frame = FrameLayout(this)
+            if (wide) {
+                val split = row().apply { gravity = Gravity.TOP }
+                add(split, details, lp(0, -2).apply { weight = 1f; rightMargin = dp(14) })
+                add(split, frame, lp(0, -2).apply { weight = 1f })
+                add(body, split)
+            } else {
+                space(body, 12)
+                add(body, frame)
+            }
+            space(details, if (wide) 6 else 12)
+            add(details, hint)
+            space(details, 8)
+            show = {
+                val step = flow.current
+                val position = flow.index
+                progress.text = "Шаг ${position + 1} из ${flow.size}"
+                if (resources.configuration.fontScale > 1.25f) {
+                    replay.text = ""
+                    replay.compoundDrawablePadding = 0
+                    replay.minWidth = dp(48)
+                    replay.setPadding(dp(12), 0, dp(12), 0)
+                    replay.contentDescription = "Повторить анимацию"
+                }
+                for (i in 0 until flow.size) segments.getChildAt(i).background = shape(if (i <= position) accent else line, 4)
+                title.text = step.title
+                hint.text = step.hint
+                prev.text = if (position == 0) "К темам" else "Назад"
+                next.text = if (flow.last) "Готово" else "Далее"
+                val preview = lessonScene(step) { if (flow.index == position) move(true) }
+                frame.removeAllViews()
+                frame.addView(preview, FrameLayout.LayoutParams(-1, -2))
+                replay.visibility = if (motionEnabled()) View.VISIBLE else View.GONE
+                replay.setOnClickListener { preview.replay() }
+                (body.parent as? ScrollView)?.scrollTo(0, 0)
+            }
         }
+        lessonDialog = dialog
+        show()
+    }
+
+    private fun lessonScene(step: GuideStep, advance: () -> Unit): GuidePreview {
+        val chat = step == GuideStep.SEND || step == GuideStep.SENT || step == GuideStep.READ
+        val telegram = chat || step == GuideStep.PROXY
+        val compact = wideLesson() || resources.configuration.screenHeightDp < 620
+        val scene = column().apply {
+            background = shape(this@MainActivity.background, 20, line)
+            setPadding(dp(14), dp(if (compact) 9 else 14), dp(14), dp(if (compact) 16 else 22))
+            minimumHeight = dp(if (compact) 142 else 190)
+        }
+        val header = row()
+        header.addView(icon(if (telegram) R.drawable.ic_send else R.drawable.ic_wave, accent, 20))
+        val caption = when {
+            chat -> "Личный чат"
+            telegram -> "Telegram"
+            step == GuideStep.ADD -> "Профили"
+            step == GuideStep.IMPORT -> "Импорт профилей"
+            else -> "Волна"
+        }
+        add(header, text(caption, 14f, ink, 600), lp(0, -2).apply { weight = 1f; leftMargin = dp(7) })
+        add(header, text("Пример", 12f, muted, 500), lp(-2, -2))
+        add(scene, header)
+        space(scene, if (compact) 8 else 18)
+        var input: GuideInput? = null
+        fun demoText(value: String) = GuideInput(this, value).apply {
+            setTextColor(ink)
+            setTextSize(15f)
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(dp(12), 0, dp(8), 0)
+            minHeight = dp(48)
+            background = shape(surface, if (chat) 25 else 12, line)
+            input = this
+        }
+        fun button(label: String) = modalButton(label, true, advance).also { add(scene, it) }
+        val target = when (step) {
+            GuideStep.POWER -> {
+                val group = column().apply { gravity = Gravity.CENTER_HORIZONTAL }
+                val size = dp(if (compact) 64 else 78)
+                val key = FrameLayout(this).apply {
+                    background = ripple(tint, 28, line)
+                    addView(icon(R.drawable.ic_power, accent), FrameLayout.LayoutParams(dp(36), dp(36), Gravity.CENTER))
+                }
+                add(group, key, lp(size, size))
+                space(group, 8)
+                add(group, text("Подключиться", 15f, accent, 600).apply { gravity = Gravity.CENTER })
+                group.contentDescription = "Подключиться"
+                respond(group, advance)
+                add(scene, group)
+                key
+            }
+            GuideStep.PROFILE -> {
+                val card = row().apply {
+                    background = ripple(surface, 16, line)
+                    setPadding(dp(12), dp(14), dp(10), dp(14))
+                }
+                card.addView(icon(R.drawable.ic_wifi, accent))
+                val words = column()
+                add(words, text("Профиль", 12f, muted))
+                space(words, 4)
+                add(words, text("Стандарт", 15f, ink, 550))
+                add(card, words, lp(0, -2).apply { weight = 1f; leftMargin = dp(10) })
+                card.addView(icon(R.drawable.ic_chevron_right))
+                respond(card, advance)
+                add(scene, card)
+                card
+            }
+            GuideStep.ADD, GuideStep.OPEN -> {
+                val info = row().apply { gravity = Gravity.CENTER }
+                info.addView(icon(R.drawable.ic_check, accent, 20))
+                add(info, text(if (step == GuideStep.ADD) "Стандарт" else "Ждём Telegram", 15f, ink, 550),
+                    lp(-2, -2).apply { leftMargin = dp(6) })
+                add(scene, info)
+                space(scene, 20)
+                if (step == GuideStep.ADD) button("Добавить профиль") else button("Открыть Telegram").apply {
+                    setCompoundDrawablesRelativeWithIntrinsicBounds(R.drawable.ic_send, 0, 0, 0)
+                    compoundDrawablePadding = dp(6)
+                }
+            }
+            GuideStep.PROXY -> {
+                add(scene, text("Прокси SOCKS5", 16f, ink, 600))
+                space(scene, 6)
+                add(scene, text("Сервер   127.0.0.1", 14f, muted))
+                space(scene, if (compact) 8 else 18)
+                button("Подключить прокси")
+            }
+            GuideStep.IMPORT -> {
+                add(scene, demoText("https://example.org/sub"))
+                space(scene, if (compact) 6 else 12)
+                button("Импортировать")
+            }
+            GuideStep.SEND -> {
+                space(scene, 32)
+                val compose = row()
+                add(compose, demoText("Привет!"), lp(0, -2).apply { weight = 1f })
+                val send = FrameLayout(this).apply {
+                    background = ripple(color("#285CE8"), 24)
+                    contentDescription = "Отправить пример"
+                    addView(icon(R.drawable.ic_send, Color.WHITE), FrameLayout.LayoutParams(dp(22), dp(22), Gravity.CENTER))
+                    respond(this, advance)
+                }
+                add(compose, send, lp(dp(48), dp(48)).apply { leftMargin = dp(6) })
+                add(scene, compose)
+                send
+            }
+            GuideStep.SENT, GuideStep.READ -> {
+                space(scene, 28)
+                val read = step == GuideStep.READ
+                val bubble = row().apply {
+                    minimumHeight = dp(52)
+                    setPadding(dp(16), dp(10), dp(12), dp(10))
+                    background = ripple(tint, 20)
+                    contentDescription = if (read) "Привет! Прочитано. Завершить" else "Привет! Отправлено. Показать прочтение"
+                    respond(this, advance)
+                }
+                add(bubble, text("Привет!", 16f, ink), lp(-2, -2))
+                add(bubble, text(if (read) "✓✓" else "✓", 15f, accent, 650), lp(-2, -2).apply { leftMargin = dp(10) })
+                add(scene, bubble, lp(-2, -2).apply { gravity = Gravity.END })
+                bubble
+            }
+        }
+        return GuidePreview(this, scene, target, input, ::motionEnabled)
     }
 
     private fun chooseTheme() {
@@ -1394,15 +1670,16 @@ class MainActivity : Activity() {
         val animateState = lastState.isNotEmpty() && !lastState.startsWith(stage.name + "|") && motionEnabled()
         val playWave = stage == ConnectionStage.STARTING && animateState
         lastState = code
-        stateText?.text = stage.label
+        stateText?.text = if (stage == ConnectionStage.OFF) "Готово к работе" else stage.label
         supportingText?.text = detail
         statusChip?.text = when {
             backup -> "Запасной профиль"
             service?.paused == true -> "Через VPN"
-            stage == ConnectionStage.ACTIVE || stage == ConnectionStage.IDLE || stage == ConnectionStage.WAITING || stage == ConnectionStage.ROUTING -> "Прокси запущен"
+            stage == ConnectionStage.ROUTING -> "Подбор маршрута"
+            stage == ConnectionStage.ACTIVE || stage == ConnectionStage.IDLE || stage == ConnectionStage.WAITING -> "Прокси запущен"
             stage == ConnectionStage.STARTING -> "Подключение"
             stage == ConnectionStage.ERROR -> "Сбой подключения"
-            else -> "Волна"
+            else -> "Прокси выключен"
         }
         actionLabel?.text = if (service == null) "Подключиться" else "Отключиться"
         actionButton?.contentDescription = actionLabel?.text
@@ -1478,7 +1755,7 @@ class MainActivity : Activity() {
         for (client in listOf("org.telegram.messenger", "org.telegram.messenger.web", "org.thunderdog.challegram")) {
             try {
                 startActivity(Intent(Intent.ACTION_VIEW, uri).setPackage(client))
-                handedOffToTelegram = true
+                releaseWhenIdle = true
                 return
             } catch (_: ActivityNotFoundException) {
                 continue

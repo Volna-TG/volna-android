@@ -21,13 +21,12 @@ pub fn handshake(raw: &[u8], secret: &[u8]) -> Option<[i32; 3]> {
     let mut cipher = stream(&key, &raw[40..56]).ok()?;
     use zeroize::Zeroize;
     key.as_mut_slice().zeroize();
-    let mut plain = [0u8; 64];
+    let mut plain = zeroize::Zeroizing::new([0u8; 64]);
     plain.copy_from_slice(raw);
-    apply(&mut cipher, &mut plain).ok()?;
+    apply(&mut cipher, &mut plain[..]).ok()?;
     let tag = u32::from_le_bytes(plain[56..60].try_into().ok()?);
-    if !matches!(tag, 0xefefefef | 0xeeeeeeee | 0xdddddddd) { plain.zeroize(); return None; }
+    if !matches!(tag, 0xefefefef | 0xeeeeeeee | 0xdddddddd) { return None; }
     let dc = i16::from_le_bytes(plain[60..62].try_into().ok()?) as i32;
-    plain.zeroize();
     let abs = dc.abs();
     if abs == 0 || abs > 1000 { return None; }
     Some([abs, i32::from(dc < 0), tag as i32])

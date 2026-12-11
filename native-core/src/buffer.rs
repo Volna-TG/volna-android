@@ -1,7 +1,7 @@
 use jni::objects::{JByteArray, JClass};
 use jni::sys::{jboolean, jint, jlong, JNI_FALSE, JNI_TRUE};
 use jni::JNIEnv;
-use zeroize::Zeroizing;
+use zeroize::Zeroize;
 
 const CHUNK_BYTES: usize = 16 * 1024;
 
@@ -43,8 +43,21 @@ fn transcode<const CAPACITY: usize>(
     length: jint,
     plain: JByteArray,
 ) -> jboolean {
-    let mut scratch = Zeroizing::new([0i8; CAPACITY]);
+    let mut scratch = [0i8; CAPACITY];
     let region = &mut scratch[..length as usize];
+    let result = transcode_region(env, decrypt, encrypt, data, region, plain);
+    region.zeroize();
+    result
+}
+
+fn transcode_region(
+    env: &mut JNIEnv,
+    decrypt: jlong,
+    encrypt: jlong,
+    data: JByteArray,
+    region: &mut [i8],
+    plain: JByteArray,
+) -> jboolean {
     if env.get_byte_array_region(&data, 0, region).is_err() {
         return JNI_FALSE;
     }

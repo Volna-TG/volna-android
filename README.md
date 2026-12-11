@@ -1,5 +1,5 @@
 <p align="center"><img src="docs/assets/wave.svg" width="100%" alt="Волна — прокси для Telegram на Android"></p>
-<p align="center"><img src="docs/assets/version.svg" alt="2.7.9"> <img src="docs/assets/platform.svg" alt="Android 8+"> <img src="docs/assets/license.svg" alt="MIT"> <img src="docs/assets/build.svg" alt="Gradle"></p>
+<p align="center"><img src="docs/assets/version.svg" alt="2.7.10"> <img src="docs/assets/platform.svg" alt="Android 8+"> <img src="docs/assets/license.svg" alt="MIT"> <img src="docs/assets/build.svg" alt="Gradle"></p>
 
 При переходе с 2.7.7 установите APK вручную один раз. Новая «Волна» появится рядом со старой и будет получать следующие версии через «Проверить обновления».
 <p align="center"><a href="../../releases/latest">Скачать APK</a> · <a href="README.en.md">English</a> · <a href="https://t.me/TgUnlock2026">Канал проекта</a></p>

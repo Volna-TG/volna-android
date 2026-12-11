@@ -18,8 +18,7 @@ import java.util.concurrent.atomic.AtomicReference;
 
 public final class TgWebEngine {
     private static final int HANDSHAKE_LEN = 64;
-    private static final int READ_BUFFER = NativeCrypto.BUFFER_BYTES;
-    private static final byte[] ZERO_64 = new byte[64];
+    private static final int READ_BUFFER = LocalProxy.INITIAL_BUFFER;
     private static final SecureRandom RNG = new SecureRandom();
 
     private volatile boolean running = false;
@@ -140,6 +139,7 @@ public final class TgWebEngine {
             long now = android.os.SystemClock.elapsedRealtime();
             boolean becameActive = lastTraffic == 0 || now - lastTraffic >= 40_000;
             lastTraffic = now;
+            if (!routeReady && routeProbeAllowed) markRouteReady(generation);
             if (becameActive && firstTrafficListener != null) firstTrafficListener.run();
         }
     }
@@ -190,20 +190,24 @@ public final class TgWebEngine {
             request.reply(0);
             client.setSoTimeout(7000);
             byte[] incoming = readExactly(client.getInputStream(), HANDSHAKE_LEN);
-            byte[] material = Arrays.copyOfRange(incoming, 8, 56);
-            byte[] clear;
-            try (NativeCrypto.Stream stream = newStream(Arrays.copyOfRange(material, 0, 32),
-                                                       Arrays.copyOfRange(material, 32, 48))) {
-                clear = crypt(stream, incoming);
-            }
-            int tag = java.nio.ByteBuffer.wrap(clear, 56, 4)
-                    .order(java.nio.ByteOrder.LITTLE_ENDIAN).getInt();
-            if (tag != 0xefefefef && tag != 0xeeeeeeee && tag != 0xdddddddd) return;
-            client.setSoTimeout(0);
-            byte[] relayInit = generateRelayInit(Arrays.copyOfRange(clear, 56, 60), dc);
-            try (CryptoContext crypto = buildCryptoContext(material, relayInit)) {
-                ws.send(relayInit);
-                bridge(client, ws, crypto, new TgWebMsgSplitter(tag), generation);
+            try (NativeCrypto.Stream clientDecrypt = NativeCrypto.handshakeStream(incoming, false)) {
+                byte[] clear = clientDecrypt.update(incoming);
+                int tag = java.nio.ByteBuffer.wrap(clear, 56, 4)
+                        .order(java.nio.ByteOrder.LITTLE_ENDIAN).getInt();
+                Arrays.fill(clear, (byte) 0);
+                if (tag != 0xefefefef && tag != 0xeeeeeeee && tag != 0xdddddddd) return;
+                client.setSoTimeout(0);
+                byte[] relay = generateRelayInit(tag, dc);
+                try (NativeCrypto.Stream clientEncrypt = NativeCrypto.handshakeStream(incoming, true);
+                     NativeCrypto.Stream telegramEncrypt = NativeCrypto.handshakeStream(relay, false);
+                     NativeCrypto.Stream telegramDecrypt = NativeCrypto.handshakeStream(relay, true)) {
+                    NativeCrypto.encryptHandshakeTail(telegramEncrypt, relay);
+                    ws.send(relay);
+                    Arrays.fill(incoming, (byte) 0);
+                    Arrays.fill(relay, (byte) 0);
+                    CryptoContext crypto = new CryptoContext(clientDecrypt, clientEncrypt, telegramEncrypt, telegramDecrypt);
+                    bridge(client, ws, crypto, new TgWebMsgSplitter(tag), generation);
+                }
             }
         } finally {
             ws.abort();
@@ -237,10 +241,11 @@ public final class TgWebEngine {
     }
 
     private void pipe(InputStream input, OutputStream output, boolean downstream, long generation) throws IOException {
-        byte[] buffer = new byte[16 * 1024];
+        byte[] buffer = new byte[READ_BUFFER];
         for (int length; running && (length = input.read(buffer)) != -1;) {
             output.write(buffer, 0, length);
             if (downstream) recordTraffic(generation);
+            buffer = LocalProxy.growBuffer(buffer, length);
         }
     }
 
@@ -251,24 +256,20 @@ public final class TgWebEngine {
             try {
                 RawWebSocket ws = dialer.open(2, 6500, 0);
                 ws.setReadDeadline(3700);
-                byte[] init = generateRelayInit(new byte[]{(byte) 0xef, (byte) 0xef, (byte) 0xef, (byte) 0xef}, 2);
-                byte[] key = Arrays.copyOfRange(init, 8, 40);
-                byte[] iv = Arrays.copyOfRange(init, 40, 56);
-                byte[] reverse = reverse(Arrays.copyOfRange(init, 8, 56));
+                byte[] init = generateRelayInit(0xefefefef, 2);
                 TelegramProbe probe = new TelegramProbe();
-                try (NativeCrypto.Stream up = newStream(key, iv);
-                     NativeCrypto.Stream down = newStream(Arrays.copyOfRange(reverse, 0, 32),
-                                                          Arrays.copyOfRange(reverse, 32, 48))) {
-                    crypt(up, ZERO_64);
+                try (NativeCrypto.Stream up = NativeCrypto.handshakeStream(init, false);
+                     NativeCrypto.Stream down = NativeCrypto.handshakeStream(init, true)) {
+                    NativeCrypto.encryptHandshakeTail(up, init);
                     ws.send(init);
-                    ws.send(crypt(up, probe.request()));
+                    ws.send(up.update(probe.request()));
                     TelegramProbe.Reply response = probe.reply();
                     byte[] packet = new byte[response.remaining(Integer.MAX_VALUE)];
                     while (!response.complete()) {
                         int received = ws.read(packet);
                         if (received < 0) return false;
                         int take = response.remaining(received);
-                        byte[] decoded = crypt(down, take == packet.length ? packet : Arrays.copyOf(packet, take));
+                        byte[] decoded = down.update(take == packet.length ? packet : Arrays.copyOf(packet, take));
                         response.append(decoded, decoded.length);
                     }
                     return response.valid();
@@ -319,6 +320,7 @@ public final class TgWebEngine {
                     NativeCrypto.transcodeBuffer(crypto.clientDecrypt, crypto.telegramEncrypt, buf, n, capture);
                     splitter.split(buf, capture, n, send);
                     ws.flush();
+                    buf = LocalProxy.growBuffer(buf, n);
                 }
                 if (clientEnded.get() && !done.get()) {
                     splitter.finish(send);
@@ -347,6 +349,7 @@ public final class TgWebEngine {
                     NativeCrypto.transcodeBuffer(crypto.telegramDecrypt, crypto.clientEncrypt, buffer, length, null);
                     out.write(buffer, 0, length);
                     recordTraffic(generation);
+                    buffer = LocalProxy.growBuffer(buffer, length);
                 }
             } catch (Exception e) {
                 if (!clientEnded.get())
@@ -372,7 +375,7 @@ public final class TgWebEngine {
         if (failure != null && running && !clientEnded.get()) markRouteError(failure, generation);
     }
 
-    private static final class CryptoContext implements AutoCloseable {
+    private static final class CryptoContext {
         final NativeCrypto.Stream clientDecrypt;
         final NativeCrypto.Stream clientEncrypt;
         final NativeCrypto.Stream telegramEncrypt;
@@ -385,50 +388,9 @@ public final class TgWebEngine {
             this.telegramEncrypt = telegramEncrypt;
             this.telegramDecrypt = telegramDecrypt;
         }
-        public void close(){clientDecrypt.close();clientEncrypt.close();telegramEncrypt.close();telegramDecrypt.close();}
     }
 
-    private static CryptoContext buildCryptoContext(byte[] clientMaterial,
-                                                    byte[] relayInit) throws Exception {
-        NativeCrypto.Stream clientDec = null;
-        NativeCrypto.Stream clientEnc = null;
-        NativeCrypto.Stream tgEnc = null;
-        NativeCrypto.Stream tgDec = null;
-        boolean complete = false;
-        try {
-            byte[] clientPrekey = Arrays.copyOfRange(clientMaterial, 0, 32);
-            byte[] clientIv = Arrays.copyOfRange(clientMaterial, 32, 48);
-            clientDec = newStream(clientPrekey, clientIv);
-            crypt(clientDec, ZERO_64);
-
-            byte[] reversedClient = reverse(clientMaterial);
-            byte[] clientEncPrekey = Arrays.copyOfRange(reversedClient, 0, 32);
-            byte[] clientEncIv = Arrays.copyOfRange(reversedClient, 32, 48);
-            clientEnc = newStream(clientEncPrekey, clientEncIv);
-
-            byte[] relayKey = Arrays.copyOfRange(relayInit, 8, 40);
-            byte[] relayIv = Arrays.copyOfRange(relayInit, 40, 56);
-            tgEnc = newStream(relayKey, relayIv);
-            crypt(tgEnc, ZERO_64);
-
-            byte[] reversedRelay = reverse(Arrays.copyOfRange(relayInit, 8, 56));
-            tgDec = newStream(Arrays.copyOfRange(reversedRelay, 0, 32),
-                    Arrays.copyOfRange(reversedRelay, 32, 48));
-
-            CryptoContext context = new CryptoContext(clientDec, clientEnc, tgEnc, tgDec);
-            complete = true;
-            return context;
-        } finally {
-            if (!complete) {
-                if (tgDec != null) tgDec.close();
-                if (tgEnc != null) tgEnc.close();
-                if (clientEnc != null) clientEnc.close();
-                if (clientDec != null) clientDec.close();
-            }
-        }
-    }
-
-    private static byte[] generateRelayInit(byte[] protocolTag, int dcIndex) throws Exception {
+    private static byte[] generateRelayInit(int tag, int dcIndex) {
         byte[] raw = new byte[HANDSHAKE_LEN];
         while (true) {
             RNG.nextBytes(raw);
@@ -441,31 +403,9 @@ public final class TgWebEngine {
             break;
         }
 
-        byte[] key = Arrays.copyOfRange(raw, 8, 40);
-        byte[] iv = Arrays.copyOfRange(raw, 40, 56);
-        byte[] encryptedFull;
-        try(NativeCrypto.Stream stream=newStream(key,iv)){encryptedFull=crypt(stream,raw);}
-        byte[] result = Arrays.copyOf(raw, raw.length);
-        byte[] tail = new byte[8];
-        System.arraycopy(protocolTag, 0, tail, 0, 4);
-        tail[4] = (byte) (dcIndex & 0xFF);
-        tail[5] = (byte) ((dcIndex >>> 8) & 0xFF);
-        tail[6] = (byte) RNG.nextInt(256);
-        tail[7] = (byte) RNG.nextInt(256);
-        for (int i = 0; i < 8; i++) {
-            byte keystream = (byte) (encryptedFull[56 + i] ^ raw[56 + i]);
-            result[56 + i] = (byte) (tail[i] ^ keystream);
-        }
-        return result;
-    }
-
-    private static NativeCrypto.Stream newStream(byte[] key,byte[] iv){return new NativeCrypto.Stream(key,iv);}
-    private static byte[] crypt(NativeCrypto.Stream stream,byte[] input){return stream.update(input);}
-
-    private static byte[] reverse(byte[] in) {
-        byte[] out = new byte[in.length];
-        for (int i = 0; i < in.length; i++) out[i] = in[in.length - 1 - i];
-        return out;
+        java.nio.ByteBuffer.wrap(raw, 56, 8).order(java.nio.ByteOrder.LITTLE_ENDIAN)
+                .putInt(tag).putShort((short) dcIndex);
+        return raw;
     }
 
     private static boolean startsWith(byte[] b, String ascii) {

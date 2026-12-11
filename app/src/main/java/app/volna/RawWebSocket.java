@@ -26,7 +26,6 @@ public class RawWebSocket {
     private static final int BUFFER_BYTES = 8 * 1024;
 
     private final byte[] sendMask = new byte[4];
-    private byte[] maskedChunk;
     private byte[] controlPayload;
     private int frameRemaining;
     private int messageBytes;
@@ -34,7 +33,7 @@ public class RawWebSocket {
     private boolean sendingFragments;
     private boolean outputPending;
     private final InputStream in;
-    private final OutputStream out;
+    private final FrameOutput out;
     private final Socket socket;
     private volatile boolean closed = false;
     private static final SecureRandom rng = new SecureRandom();
@@ -47,7 +46,7 @@ public class RawWebSocket {
                 return in.read(buffer, offset, length);
             }
         }, BUFFER_BYTES);
-        this.out = new java.io.BufferedOutputStream(socket.getOutputStream(), BUFFER_BYTES);
+        this.out = new FrameOutput(socket.getOutputStream());
     }
 
     private long readDeadline;
@@ -108,7 +107,8 @@ public class RawWebSocket {
             while (true) {
                 ws.enforceReadDeadline();
                 String line = readLine(ws.in);
-                if (line == null || line.isEmpty()) break;
+                if (line == null) throw new IOException("Incomplete WebSocket upgrade");
+                if (line.isEmpty()) break;
                 headerLines++;
                 headerChars += line.length();
                 if (headerLines > 64 || headerChars > 64 * 1024)
@@ -135,7 +135,7 @@ public class RawWebSocket {
 
             if (statusCode == 101) {
                 boolean upgradeOk = "websocket".equalsIgnoreCase(upgradeHeader);
-                boolean connectionOk = connectionHeader.toLowerCase(Locale.US).contains("upgrade");
+                boolean connectionOk = containsUpgrade(connectionHeader);
                 boolean acceptOk = constantTimeEquals(expectedAccept, acceptHeader);
                 if (!upgradeOk || !connectionOk || !acceptOk) {
                     ws.closeQuiet();
@@ -160,6 +160,13 @@ public class RawWebSocket {
         }
     }
 
+
+    static boolean containsUpgrade(String header) {
+        for (String token : header.split(",")) {
+            if ("upgrade".equalsIgnoreCase(token.trim())) return true;
+        }
+        return false;
+    }
 
     private static String websocketAccept(String key) throws Exception {
         MessageDigest sha1 = MessageDigest.getInstance("SHA-1");
@@ -325,19 +332,42 @@ public class RawWebSocket {
         }
         out.write(sendMask);
         outputPending = true;
-        if (length == 0) return;
+        out.writeMasked(data, start, length, sendMask);
+    }
 
-        int needed = Math.min(BUFFER_BYTES, length);
-        if (maskedChunk == null || maskedChunk.length < needed) {
-            int capacity = Math.max(256, Integer.highestOneBit(needed - 1) << 1);
-            maskedChunk = new byte[capacity];
+    private static final class FrameOutput extends java.io.BufferedOutputStream {
+        FrameOutput(OutputStream socket) {
+            super(socket, BUFFER_BYTES);
         }
-        for (int offset = 0; offset < length;) {
-            int count = Math.min(maskedChunk.length, length - offset);
-            for (int i = 0; i < count; i++)
-                maskedChunk[i] = (byte) (data[start + offset + i] ^ sendMask[(offset + i) & 3]);
-            out.write(maskedChunk, 0, count);
-            offset += count;
+
+        void writeMasked(byte[] data, int start, int length, byte[] mask) throws IOException {
+            for (int offset = 0; offset < length;) {
+                if (count == buf.length) {
+                    out.write(buf, 0, count);
+                    count = 0;
+                }
+                int size = Math.min(buf.length - count, length - offset);
+                byte[] target = buf;
+                int dest = count;
+                int source = start + offset;
+                int end = source + size;
+                byte first = mask[offset & 3];
+                byte second = mask[(offset + 1) & 3];
+                byte third = mask[(offset + 2) & 3];
+                byte fourth = mask[(offset + 3) & 3];
+                while (source <= end - 4) {
+                    target[dest++] = (byte) (data[source++] ^ first);
+                    target[dest++] = (byte) (data[source++] ^ second);
+                    target[dest++] = (byte) (data[source++] ^ third);
+                    target[dest++] = (byte) (data[source++] ^ fourth);
+                }
+                while (source < end) {
+                    target[dest++] = (byte) (data[source] ^ mask[(source - start) & 3]);
+                    source++;
+                }
+                count += size;
+                offset += size;
+            }
         }
     }
 

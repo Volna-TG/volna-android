@@ -11,9 +11,20 @@ public final class LocalProxyTest {
     private static final byte[] PASSWORD = "test-pass".getBytes(StandardCharsets.US_ASCII);
 
     public static void main(String[] args) throws Exception {
+        byte[] buffer = new byte[LocalProxy.INITIAL_BUFFER];
+        equal(2048, buffer.length);
+        if (LocalProxy.growBuffer(buffer, 64) != buffer) throw new AssertionError("Short read allocated a buffer");
+        while (buffer.length < 16384) {
+            byte[] next = LocalProxy.growBuffer(buffer, buffer.length);
+            equal(buffer.length * 2, next.length);
+            buffer = next;
+        }
+        if (LocalProxy.growBuffer(buffer, buffer.length) != buffer) throw new AssertionError("Exceeded buffer cap");
         try (LocalProxy proxy = new LocalProxy(0, () -> { throw new AssertionError("Listener failed"); })) {
+            if (proxy.hasRoute()) throw new AssertionError("Listener ready before route attachment");
             int port = proxy.port();
             proxy.setRoute(client -> respond(client, 21));
+            if (!proxy.hasRoute()) throw new AssertionError("Missing listener route");
             try (Socket client = connect(port)) {
                 OutputStream out = client.getOutputStream();
                 out.write(new byte[]{5, 1, 0});
@@ -33,6 +44,8 @@ public final class LocalProxyTest {
                     request(replacement, 42);
                 }
             }
+            proxy.setRoute(null);
+            if (proxy.hasRoute()) throw new AssertionError("Detached listener still ready");
             try {
                 ListenerPort.bindExact(port).close();
                 throw new AssertionError("Port collision was silently ignored");

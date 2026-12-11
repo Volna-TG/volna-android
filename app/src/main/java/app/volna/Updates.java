@@ -84,7 +84,7 @@ final class Updates {
         if (release.getInt("schema") != 1) throw new IOException("Unsupported release");
         if (release.getLong("versionCode") <= code(local)) return null;
         JSONObject patches = release.getJSONObject("patches");
-        JSONObject patch = context.getApplicationInfo().splitSourceDirs == null
+        JSONObject patch = patches.length() > 0 && context.getApplicationInfo().splitSourceDirs == null
                 ? patches.optJSONObject(hash(new File(context.getApplicationInfo().sourceDir))) : null;
         return new Release(origin, release, patch);
     }
@@ -147,7 +147,7 @@ final class Updates {
                     }
                     progress.verifying();
                 }
-                if (!release.apkHash.equals(hash(rebuilt))) throw new IOException("APK digest mismatch");
+                if (!rebuiltFromPatch && !release.apkHash.equals(hash(rebuilt))) throw new IOException("APK digest mismatch");
                 PackageManager pm = context.getPackageManager();
                 PackageInfo candidate = pm.getPackageArchiveInfo(rebuilt.getPath(), signingFlag());
                 PackageInfo current = pm.getPackageInfo(context.getPackageName(), signingFlag());

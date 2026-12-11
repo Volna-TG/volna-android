@@ -11,6 +11,32 @@ public final class NativeCrypto {
 
     public static void initialize() {}
 
+    static Stream handshakeStream(byte[] packet, boolean reverse) {
+        if (packet.length != 64) throw new IllegalArgumentException("Invalid handshake length");
+        byte[] key = new byte[32];
+        byte[] iv = new byte[16];
+        try {
+            if (reverse) {
+                for (int i = 0; i < key.length; i++) key[i] = packet[55 - i];
+                for (int i = 0; i < iv.length; i++) iv[i] = packet[23 - i];
+            } else {
+                System.arraycopy(packet, 8, key, 0, key.length);
+                System.arraycopy(packet, 40, iv, 0, iv.length);
+            }
+            return new Stream(key, iv);
+        } finally {
+            java.util.Arrays.fill(key, (byte) 0);
+            java.util.Arrays.fill(iv, (byte) 0);
+        }
+    }
+
+    static void encryptHandshakeTail(Stream stream, byte[] packet) {
+        if (packet.length != 64) throw new IllegalArgumentException("Invalid handshake length");
+        byte[] encrypted = stream.update(packet);
+        System.arraycopy(encrypted, 56, packet, 56, 8);
+        java.util.Arrays.fill(encrypted, (byte) 0);
+    }
+
     private static native long create(byte[] key, byte[] iv);
     private static native byte[] apply(long handle, byte[] input);
     private static native void release(long handle);

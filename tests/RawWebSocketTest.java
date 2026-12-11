@@ -54,7 +54,7 @@ public final class RawWebSocketTest {
     private static void verifyLengths() throws Exception {
         MemorySocket socket = new MemorySocket();
         RawWebSocket ws = new RawWebSocket(socket);
-        int[] sizes = {0, 1, 125, 126, 127, 4096, 32767, 32768, 32769, 65535, 65536, 1048577};
+        int[] sizes = {0, 1, 125, 126, 127, 4096, 8183, 8184, 8185, 8192, 16384, 32767, 32768, 32769, 65535, 65536, 1048577};
         for (int size : sizes) {
             byte[] data = payload(size, size);
             ws.send(data);
@@ -182,6 +182,8 @@ public final class RawWebSocketTest {
     }
 
     public static void main(String[] args) throws Exception {
+        if (!RawWebSocket.containsUpgrade("keep-alive, Upgrade") || RawWebSocket.containsUpgrade("no-upgrade"))
+            throw new AssertionError("Invalid upgrade token matching");
         verifyLengths();
         verifyControls();
         verifyInvalidInput();

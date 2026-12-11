@@ -53,11 +53,11 @@ public final class Profiles {
         SharedPreferences prefs = Prefs.get(context);
         String saved = prefs.getString(KEY, null);
         if (saved == null) return new ArrayList<>();
-        if (saved.equals(cachedValue) && cachedEntries != null) return new ArrayList<>(cachedEntries);
+        if (saved.equals(cachedValue) && cachedEntries != null) return cachedEntries;
         if (saved.startsWith(ProfileVault.PREFIX)) {
             List<Entry> decoded = decode(ProfileVault.open(saved));
             cachedValue = saved;
-            cachedEntries = new ArrayList<>(decoded);
+            cachedEntries = decoded;
             return decoded;
         }
 
@@ -94,14 +94,27 @@ public final class Profiles {
 
     public static synchronized Entry selected(Context context) {
         String id = Prefs.get(context).getString(SELECTED_ID, STANDARD);
-        if (STANDARD.equals(id) && Endpoints.hasStandard()) return DEFAULT;
-        List<Entry> available = list(context);
-        for (Entry entry : available) if (entry.id.equals(id)) return entry;
-        return available.isEmpty() ? null : available.get(0);
+        Entry selected = find(context, id);
+        if (selected != null) return selected;
+        if (Endpoints.hasStandard()) return DEFAULT;
+        List<Entry> bundled = ProfileCatalog.entries(context);
+        if (!bundled.isEmpty()) return bundled.get(0);
+        try {
+            List<Entry> imported = load(context);
+            return imported.isEmpty() ? null : imported.get(0);
+        } catch (Exception unavailable) {
+            return null;
+        }
     }
 
     static synchronized Entry find(Context context, String id) {
-        for (Entry entry : list(context)) if (entry.id.equals(id)) return entry;
+        if (STANDARD.equals(id)) return Endpoints.hasStandard() ? DEFAULT : null;
+        for (Entry entry : ProfileCatalog.entries(context)) if (entry.id.equals(id)) return entry;
+        try {
+            for (Entry entry : load(context)) if (entry.id.equals(id)) return entry;
+        } catch (Exception unavailable) {
+            return null;
+        }
         return null;
     }
 
@@ -168,7 +181,8 @@ public final class Profiles {
         return editor;
     }
 
-    private static void commit(Context context, SharedPreferences.Editor editor, String snapshot) {
+    private static void commit(Context context, SharedPreferences.Editor editor, String snapshot,
+                               List<Entry> entries) {
         SharedPreferences prefs = Prefs.get(context);
         SharedPreferences.Editor restore = prefs.edit()
                 .putString(KEY, prefs.getString(KEY, null))
@@ -180,7 +194,11 @@ public final class Profiles {
             }
         }
         String lastError = prefs.getString("last_error", null);
-        if (editor.commit()) return;
+        if (editor.commit()) {
+            cachedValue = prefs.getString(KEY, null);
+            cachedEntries = entries;
+            return;
+        }
 
         // SharedPreferences updates its in-memory state even if the disk write fails.
         if (!prefs.contains("last_error")) restore.putString("last_error", lastError);
@@ -200,7 +218,7 @@ public final class Profiles {
         if (saved == null) return false;
         List<Entry> previous = decode(ProfileVault.open(saved));
         if (previous.isEmpty()) throw new IllegalStateException("Предыдущая подписка недоступна");
-        List<Entry> entries = load(context);
+        List<Entry> entries = new ArrayList<>(load(context));
         entries.removeIf(entry -> source.equals(entry.source));
         entries.addAll(previous);
         if (entries.size() > MAX_PROFILES) throw new IllegalStateException("Лимит — 256 профилей");
@@ -210,13 +228,13 @@ public final class Profiles {
         String replacement = Prefs.get(context).getString(key + "_replacement", "");
         boolean restoreSelection = selected.equals(replacement) && previous.stream().anyMatch(entry -> entry.id.equals(previousSelected));
         String restored = restoreSelection ? previousSelected : retained ? selected : previous.get(0).id;
-        commit(context, update(context, entries, restored).remove(key).remove(key + "_selection").remove(key + "_replacement"), key);
+        commit(context, update(context, entries, restored).remove(key).remove(key + "_selection").remove(key + "_replacement"), key, entries);
         LinkService.profilesChanged();
         return true;
     }
 
     public static synchronized void remove(Context context, Entry entry) throws Exception {
-        List<Entry> entries = load(context);
+        List<Entry> entries = new ArrayList<>(load(context));
         entries.removeIf(item -> entry.source.isEmpty() ? item.id.equals(entry.id) : item.source.equals(entry.source));
         String selectedId = Prefs.get(context).getString(SELECTED_ID, "");
         boolean retained = builtin(context, selectedId) || entries.stream().anyMatch(item -> item.id.equals(selectedId));
@@ -225,7 +243,7 @@ public final class Profiles {
         if (key != null) {
             editor.remove(key).remove(key + "_selection").remove(key + "_replacement");
         }
-        commit(context, editor, key);
+        commit(context, editor, key, entries);
         LinkService.profilesChanged();
     }
 
@@ -271,7 +289,7 @@ public final class Profiles {
                     editor.remove(key + "_selection").remove(key + "_replacement");
                 }
             }
-            commit(context, editor, key);
+            commit(context, editor, key, entries);
             LinkService.profilesChanged();
             return links.size();
         }

@@ -1,5 +1,5 @@
 <p align="center"><img src="docs/assets/wave.svg" width="100%" alt="Volna — a local proxy for Telegram on Android"></p>
-<p align="center"><img src="docs/assets/version.svg" alt="2.7.9"> <img src="docs/assets/platform.svg" alt="Android 8+"> <img src="docs/assets/license.svg" alt="MIT"> <img src="docs/assets/build.svg" alt="Gradle"></p>
+<p align="center"><img src="docs/assets/version.svg" alt="2.7.10"> <img src="docs/assets/platform.svg" alt="Android 8+"> <img src="docs/assets/license.svg" alt="MIT"> <img src="docs/assets/build.svg" alt="Gradle"></p>
 
 If you are using 2.7.7, install this APK manually once. The new Volna app installs alongside the old one and receives future releases through Check for updates.
 <p align="center"><a href="../../releases/latest">Download APK</a> · <a href="README.md">Русский</a> · <a href="https://t.me/TgUnlock2026">Project channel</a></p>

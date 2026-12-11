@@ -27,11 +27,10 @@ final class XrayEngine {
   return ready && current != null && current.isAlive();
  }
 
- void forward(Socket client, byte[] password, Runnable onAuthenticated, Runnable onTraffic) throws IOException {
+ void forward(Socket client, byte[] password, Runnable onTraffic) throws IOException {
   client.setSoTimeout(5000);
   SocksRequest request = SocksRequest.authenticate(client, password);
   if (request == null) return;
-  onAuthenticated.run();
   try (LocalSocket tunnel = openInternal(gateway, 0)) {
    request.writeVlessHeader(tunnel.getOutputStream(), gatewayId);
    request.reply(0);

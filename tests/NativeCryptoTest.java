@@ -81,7 +81,27 @@ public final class NativeCryptoTest {
         }
     }
 
+    private static void verifyHandshakeStreams() throws Exception {
+        byte[] init = new byte[64];
+        for (int i = 0; i < init.length; i++) init[i] = (byte) (i * 13);
+        byte[] reverse = new byte[48];
+        for (int i = 0; i < reverse.length; i++) reverse[i] = init[55 - i];
+        Cipher outgoing = reference(Arrays.copyOfRange(init, 8, 40), Arrays.copyOfRange(init, 40, 56));
+        Cipher incoming = reference(Arrays.copyOf(reverse, 32), Arrays.copyOfRange(reverse, 32, 48));
+        byte[] expected = init.clone();
+        System.arraycopy(outgoing.update(init), 56, expected, 56, 8);
+        try (NativeCrypto.Stream up = NativeCrypto.handshakeStream(init, false);
+             NativeCrypto.Stream down = NativeCrypto.handshakeStream(init, true)) {
+            NativeCrypto.encryptHandshakeTail(up, init);
+            requireEqual(expected, init, "Encrypted handshake tail");
+            byte[] data = new byte[257];
+            requireEqual(outgoing.update(data), up.update(data), "Stream after handshake");
+            requireEqual(incoming.update(data), down.update(data), "Reverse stream");
+        }
+    }
+
     public static void main(String[] args) throws Exception {
+        verifyHandshakeStreams();
         byte[] clientKey = new byte[32];
         byte[] upstreamKey = new byte[32];
         byte[] iv = new byte[16];

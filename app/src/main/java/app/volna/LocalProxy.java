@@ -18,7 +18,7 @@ final class LocalProxy implements AutoCloseable {
         return thread;
     });
     private final Set<Socket> clients = new HashSet<>();
-    private Route route;
+    private volatile Route route;
     private boolean closed;
     private volatile boolean failed;
 
@@ -37,6 +37,8 @@ final class LocalProxy implements AutoCloseable {
         accept.setDaemon(true);
         accept.start();
     }
+
+    boolean hasRoute() { return route != null && !failed; }
 
     boolean failed() { return failed; }
 
@@ -90,12 +92,20 @@ final class LocalProxy implements AutoCloseable {
         finally { close(client); }
     }
 
+    static final int INITIAL_BUFFER = 2048;
+
+    static byte[] growBuffer(byte[] buffer, int received) {
+        if (received < buffer.length || buffer.length >= 16 * 1024) return buffer;
+        return new byte[buffer.length * 2];
+    }
+
     private static void copy(java.io.InputStream input, java.io.OutputStream output,
                              Runnable onTraffic) throws IOException {
-        byte[] buffer = new byte[16 * 1024];
+        byte[] buffer = new byte[INITIAL_BUFFER];
         for (int length; (length = input.read(buffer)) != -1;) {
             output.write(buffer, 0, length);
             onTraffic.run();
+            buffer = growBuffer(buffer, length);
         }
     }
 
