@@ -23,7 +23,9 @@ public class RawWebSocket {
     private static final int OP_PONG   = 0xA;
     private static final int MAX_MESSAGE_BYTES = 16 * 1024 * 1024;
 
-    private static final int BUFFER_BYTES = 8 * 1024;
+    private static final int READ_BYTES = 4096;
+    private static final int INITIAL_WRITE_BYTES = 2048;
+    private static final int MAX_WRITE_BYTES = 8192;
 
     private final byte[] sendMask = new byte[4];
     private byte[] controlPayload;
@@ -45,7 +47,7 @@ public class RawWebSocket {
                 if (readDeadline != 0) socket.setSoTimeout(remainingMillis(readDeadline));
                 return in.read(buffer, offset, length);
             }
-        }, BUFFER_BYTES);
+        }, READ_BYTES);
         this.out = new FrameOutput(socket.getOutputStream());
     }
 
@@ -246,12 +248,15 @@ public class RawWebSocket {
                 throw new IOException("Invalid WebSocket opcode");
 
             long length = size & 0x7F;
+            if ((opcode & 8) != 0 && length >= 126) throw new IOException("Extended control frame");
             if (length == 126) {
                 length = (readByte() << 8) | readByte();
+                if (length < 126) throw new IOException("Non-minimal WebSocket length");
             } else if (length == 127) {
                 length = readByte();
                 if (length >= 128) throw new IOException("Invalid WebSocket length");
                 for (int i = 1; i < 8; i++) length = (length << 8) | readByte();
+                if (length < 65536) throw new IOException("Non-minimal WebSocket length");
             }
             if (length > MAX_MESSAGE_BYTES) throw new IOException("WS frame too large: " + length);
             if ((opcode & 0x8) != 0) {
@@ -332,12 +337,19 @@ public class RawWebSocket {
         }
         out.write(sendMask);
         outputPending = true;
+        out.ensurePayloadCapacity(length);
         out.writeMasked(data, start, length, sendMask);
     }
 
     private static final class FrameOutput extends java.io.BufferedOutputStream {
         FrameOutput(OutputStream socket) {
-            super(socket, BUFFER_BYTES);
+            super(socket, INITIAL_WRITE_BYTES);
+        }
+
+        void ensurePayloadCapacity(int length) {
+            if (buf.length < MAX_WRITE_BYTES && length > buf.length - count) {
+                buf = java.util.Arrays.copyOf(buf, MAX_WRITE_BYTES);
+            }
         }
 
         void writeMasked(byte[] data, int start, int length, byte[] mask) throws IOException {

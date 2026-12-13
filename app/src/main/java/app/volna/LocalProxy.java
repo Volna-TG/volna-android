@@ -2,22 +2,42 @@ package app.volna;
 
 import java.io.IOException;
 import java.net.*;
-import java.util.ArrayList;
-import java.util.HashSet;
-import java.util.Set;
+import java.io.Closeable;
+import java.util.HashMap;
+import java.util.Map;
 import java.util.concurrent.*;
 
 final class LocalProxy implements AutoCloseable {
     interface Route { void handle(Socket client) throws Exception; }
 
+    enum Step {
+        WAITING, ACCEPTED, CREDENTIALS, REJECTED, AUTHENTICATED, UNSUPPORTED, ROUTING, FAILED, HANDSHAKE, FORWARDED
+    }
+
+    private Socket latest;
+    private volatile Step step = Step.WAITING;
+
+    Step lastStep() { return step; }
+
+    synchronized void record(Socket client, Step value) {
+        if (latest == client) step = value;
+    }
+
     private final ServerSocket server;
-    private final ThreadPoolExecutor workers = new ThreadPoolExecutor(
-            0, 40, 5, TimeUnit.SECONDS, new SynchronousQueue<>(), task -> {
-        Thread thread = new Thread(task, "volna-local-client");
-        thread.setDaemon(true);
-        return thread;
-    });
-    private final Set<Socket> clients = new HashSet<>();
+    private final ThreadPoolExecutor workers = pool("volna-local-client", 5);
+    private final ThreadPoolExecutor uploads = pool("volna-local-upload", 1);
+
+    private static ThreadPoolExecutor pool(String name, int timeout) {
+        return new ThreadPoolExecutor(0, 40, timeout, TimeUnit.SECONDS, new SynchronousQueue<>(), task -> {
+            Thread thread = new Thread(task, name);
+            thread.setDaemon(true);
+            return thread;
+        });
+    }
+
+    void upload(Runnable task) { uploads.execute(task); }
+
+    private final Map<Socket, Closeable> clients = new HashMap<>();
     private volatile Route route;
     private boolean closed;
     private volatile boolean failed;
@@ -46,7 +66,19 @@ final class LocalProxy implements AutoCloseable {
 
     synchronized void setRoute(Route next) {
         route = next;
-        for (Socket client : new ArrayList<>(clients)) close(client);
+        latest = null;
+        step = Step.WAITING;
+        for (Map.Entry<Socket, Closeable> entry : clients.entrySet()) {
+            close(entry.getKey());
+            if (entry.getValue() != null) close(entry.getValue());
+        }
+        clients.clear();
+    }
+
+    synchronized boolean attachUpstream(Socket client, Closeable tunnel) {
+        if (closed || client.isClosed() || !clients.containsKey(client)) return false;
+        clients.put(client, tunnel);
+        return true;
     }
 
     private synchronized void dispatch(Socket client) {
@@ -58,36 +90,41 @@ final class LocalProxy implements AutoCloseable {
         try {
             client.setTcpNoDelay(true);
             client.setKeepAlive(true);
-            clients.add(client);
+            clients.put(client, null);
+            latest = client;
+            step = Step.ACCEPTED;
             workers.execute(() -> {
                 try { current.handle(client); }
                 catch (Exception ignored) { }
                 finally {
                     close(client);
-                    synchronized (LocalProxy.this) { clients.remove(client); }
+                    synchronized (LocalProxy.this) {
+                        clients.remove(client);
+                        if (latest == client) latest = null;
+                    }
                 }
             });
         } catch (IOException | RejectedExecutionException busy) {
             clients.remove(client);
+            latest = null;
+            step = Step.FAILED;
             close(client);
         }
     }
 
     interface Shutdown { void run() throws IOException; }
 
-    static void forward(Socket client, java.io.InputStream upstreamInput, java.io.OutputStream upstreamOutput,
-                        Shutdown shutdownUpstream, java.io.Closeable upstream,
-                        Runnable onSent, Runnable onReceived) throws IOException {
-        Thread upload = new Thread(() -> {
+    void forward(Socket client, java.io.InputStream upstreamInput, java.io.OutputStream upstreamOutput,
+                 Shutdown shutdownUpstream, java.io.Closeable upstream,
+                 Runnable onSent, Runnable onReceived) throws IOException {
+        upload(() -> {
             try {
                 copy(client.getInputStream(), upstreamOutput, onSent);
                 shutdownUpstream.run();
             } catch (IOException failure) {
                 try { upstream.close(); } catch (IOException ignored) { }
             }
-        }, "volna-local-upload");
-        upload.setDaemon(true);
-        upload.start();
+        });
         try { copy(upstreamInput, client.getOutputStream(), onReceived); }
         finally { close(client); }
     }
@@ -109,7 +146,7 @@ final class LocalProxy implements AutoCloseable {
         }
     }
 
-    private static void close(Socket socket) {
+    private static void close(Closeable socket) {
         try { socket.close(); } catch (IOException ignored) { }
     }
 
@@ -118,5 +155,6 @@ final class LocalProxy implements AutoCloseable {
         try { server.close(); } catch (IOException ignored) { }
         setRoute(null);
         workers.shutdownNow();
+        uploads.shutdownNow();
     }
 }

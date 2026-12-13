@@ -4,6 +4,7 @@
     android:layout_height="match_parent"
     android:background="@drawable/widget_background"
     android:gravity="center_vertical"
+    android:baselineAligned="false"
     android:orientation="horizontal"
     android:padding="8dp">
 
@@ -42,7 +43,7 @@
             android:importantForAccessibility="no"
             android:includeFontPadding="false"
             android:maxLines="2"
-            android:text="Подключить"
+            android:text="@string/widget_connect"
             android:textColor="@color/widget_ink"
             android:textSize="13sp" />
 
@@ -84,7 +85,7 @@
                 android:importantForAccessibility="no"
                 android:includeFontPadding="false"
                 android:maxLines="1"
-                android:text="Волна"
+                android:text="@string/widget_name"
                 android:textColor="@color/widget_ink"
                 android:textSize="16sp" />
 
@@ -118,7 +119,7 @@
             android:layout_marginTop="6dp"
             android:background="@drawable/widget_button"
             android:clickable="true"
-            android:contentDescription="Открыть Telegram"
+            android:contentDescription="@string/widget_open_telegram"
             android:ellipsize="end"
             android:focusable="true"
             android:fontFamily="sans-serif-medium"
@@ -130,7 +131,7 @@
             android:paddingStart="4dp"
             android:paddingEnd="4dp"
             android:stateListAnimator="@null"
-            android:text="Telegram"
+            android:text="@string/widget_telegram"
             android:textAllCaps="false"
             android:textColor="@color/widget_ink"
             android:textSize="13sp" />

@@ -1,6 +1,9 @@
 <resources>
-<style name="AppTheme" parent="android:style/Theme.Material.Light.NoActionBar">
+    <color name="volna_window_background">#F7F8FA</color>
+<style name="VolnaBaseTheme" parent="android:style/Theme.Material.Light.NoActionBar">
 <item name="android:fontFamily">sans</item><item name="android:colorAccent">#285CE8</item>
-<item name="android:windowBackground">#F7F8FA</item><item name="android:statusBarColor">#F7F8FA</item><item name="android:navigationBarColor">#FFFFFF</item><item name="android:windowLightStatusBar">true</item><item name="android:windowLightNavigationBar">true</item>
+<item name="android:windowBackground">@color/volna_window_background</item><item name="android:statusBarColor">@color/volna_window_background</item><item name="android:navigationBarColor">#FFFFFF</item><item name="android:windowLightStatusBar">true</item>
 </style>
+    <bool name="light_navigation">true</bool>
+    <style name="AppTheme" parent="VolnaBaseTheme" />
 </resources>

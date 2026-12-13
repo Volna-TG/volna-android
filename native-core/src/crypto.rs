@@ -1,8 +1,8 @@
-use aes::Aes256;
+use aes::Aes256Enc;
 use ctr::cipher::{KeyIvInit, StreamCipher};
 use sha2::{Digest, Sha256};
 
-pub type Stream = ctr::Ctr128BE<Aes256>;
+pub type Stream = ctr::Ctr128BE<Aes256Enc>;
 
 pub fn stream(key: &[u8], iv: &[u8]) -> Result<Stream, &'static str> {
     Stream::new_from_slices(key, iv).map_err(|_| "Invalid cipher parameters")

@@ -11,41 +11,59 @@ import java.util.Arrays;
 
 final class SocksRequest {
     private static final byte[] USER = "volna".getBytes(StandardCharsets.US_ASCII);
-    final String host;
+    private static final byte[] PASSWORD_METHOD = {5, 2};
+    private static final byte[] NO_METHOD = {5, (byte) 255};
+    private static final byte[] ACCEPT = {1, 0};
+    private static final byte[] DENY = {1, 1};
+    private static final byte[] CONNECTED = {5, 0, 0, 1, 0, 0, 0, 0, 0, 0};
     final int port;
     private final int addressType;
     private final byte[] address;
     private final OutputStream output;
 
-    private SocksRequest(String host, int port, int addressType, byte[] address, OutputStream output) {
-        this.host = host;
+    private SocksRequest(int port, int addressType, byte[] address, OutputStream output) {
         this.port = port;
         this.addressType = addressType;
         this.address = address;
         this.output = output;
     }
 
-    static SocksRequest authenticate(Socket socket, byte[] password) throws IOException {
+    static SocksRequest authenticate(LocalProxy proxy, Socket socket, byte[] password) throws IOException {
         DataInputStream input = new DataInputStream(socket.getInputStream());
         OutputStream output = socket.getOutputStream();
 
-        if (input.readUnsignedByte() != 5) return null;
-        byte[] methods = bytes(input, input.readUnsignedByte());
+        byte[] scratch = new byte[Math.max(password.length, 4)];
+        input.readFully(scratch, 0, 2);
+        if (scratch[0] != 5) return null;
+        int count = scratch[1] & 255;
+        byte[] methods = count <= scratch.length ? scratch : new byte[count];
+        input.readFully(methods, 0, count);
         boolean supportsPassword = false;
-        for (byte method : methods) supportsPassword |= method == 2;
-        output.write(new byte[]{5, (byte) (supportsPassword ? 2 : 255)});
-        if (!supportsPassword || input.readUnsignedByte() != 1) return null;
+        for (int i = 0; i < count; i++) supportsPassword |= methods[i] == 2;
+        proxy.record(socket, supportsPassword ? LocalProxy.Step.CREDENTIALS : LocalProxy.Step.REJECTED);
+        output.write(supportsPassword ? PASSWORD_METHOD : NO_METHOD);
+        if (!supportsPassword) return null;
 
-        byte[] user = bytes(input, input.readUnsignedByte());
-        byte[] pass = bytes(input, input.readUnsignedByte());
-        boolean allowed = MessageDigest.isEqual(USER, user) & MessageDigest.isEqual(password, pass);
-        Arrays.fill(pass, (byte) 0);
-        output.write(new byte[]{1, (byte) (allowed ? 0 : 1)});
-        if (!allowed || input.readUnsignedByte() != 5) return null;
+        input.readFully(scratch, 0, 2);
+        if (scratch[0] != 1) return null;
+        byte[] user = bytes(input, scratch[1] & 255);
+        int size = input.readUnsignedByte();
+        byte[] pass = size == scratch.length ? scratch : new byte[size];
+        boolean allowed;
+        try {
+            input.readFully(pass);
+            allowed = MessageDigest.isEqual(USER, user) & MessageDigest.isEqual(password, pass);
+        } finally {
+            Arrays.fill(pass, (byte) 0);
+        }
+        proxy.record(socket, allowed ? LocalProxy.Step.AUTHENTICATED : LocalProxy.Step.REJECTED);
+        output.write(allowed ? ACCEPT : DENY);
+        if (!allowed) return null;
 
-        int command = input.readUnsignedByte();
-        if (input.readUnsignedByte() != 0) return null;
-        int type = input.readUnsignedByte();
+        input.readFully(scratch, 0, 4);
+        if (scratch[0] != 5 || scratch[2] != 0) return null;
+        int command = scratch[1] & 255;
+        int type = scratch[3] & 255;
         byte[] address;
         switch (type) {
             case 1: address = bytes(input, 4); break;
@@ -57,14 +75,19 @@ final class SocksRequest {
             reply(output, 8);
             return null;
         }
-        String host = type == 3 ? new String(address, StandardCharsets.US_ASCII)
-                : InetAddress.getByAddress(address).getHostAddress();
-        int port = input.readUnsignedShort();
+        input.readFully(scratch, 0, 2);
+        int port = ((scratch[0] & 255) << 8) | (scratch[1] & 255);
         if (command != 1) {
             reply(output, 7);
             return null;
         }
-        return new SocksRequest(host, port, type, address, output);
+        proxy.record(socket, LocalProxy.Step.ROUTING);
+        return new SocksRequest(port, type, address, output);
+    }
+
+    String host() throws java.net.UnknownHostException {
+        return addressType == 3 ? new String(address, StandardCharsets.US_ASCII)
+                : InetAddress.getByAddress(address).getHostAddress();
     }
 
     void writeVlessHeader(OutputStream stream, java.util.UUID id) throws IOException {
@@ -80,7 +103,7 @@ final class SocksRequest {
     void reply(int status) throws IOException { reply(output, status); }
 
     private static void reply(OutputStream output, int status) throws IOException {
-        output.write(new byte[]{5, (byte) status, 0, 1, 0, 0, 0, 0, 0, 0});
+        output.write(status == 0 ? CONNECTED : new byte[]{5, (byte) status, 0, 1, 0, 0, 0, 0, 0, 0});
     }
 
     private static byte[] bytes(DataInputStream input, int length) throws IOException {

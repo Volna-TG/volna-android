@@ -43,7 +43,7 @@ Five quick taps on the project name open the wave animation. The home screen inc
 
 ### VPN routing
 
-Android assigns a default network per application. Include Volna in your VPN's per-app list if you use split tunneling. A Telegram-only VPN does not cover the local proxy's outgoing sockets. Standard forwards new DC connections through the selected VPN network. Profile mode switches the outbound inside the running Xray process. When Android removes the old network, TCP streams using it may need to reconnect.
+Android assigns a default network per application. Include Volna in your VPN's per-app list if you use split tunneling. A Telegram-only VPN does not cover the local proxy's outgoing sockets. Standard forwards new DC connections through the selected VPN network. In profile mode, Volna selects a route for each new connection. Xray uses temporary local identifiers to distinguish a profile connection from a direct connection. When Android removes the old network, TCP streams using it may need to reconnect.
 
 ### Build from source
 

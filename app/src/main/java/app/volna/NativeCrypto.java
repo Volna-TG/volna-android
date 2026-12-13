@@ -13,21 +13,7 @@ public final class NativeCrypto {
 
     static Stream handshakeStream(byte[] packet, boolean reverse) {
         if (packet.length != 64) throw new IllegalArgumentException("Invalid handshake length");
-        byte[] key = new byte[32];
-        byte[] iv = new byte[16];
-        try {
-            if (reverse) {
-                for (int i = 0; i < key.length; i++) key[i] = packet[55 - i];
-                for (int i = 0; i < iv.length; i++) iv[i] = packet[23 - i];
-            } else {
-                System.arraycopy(packet, 8, key, 0, key.length);
-                System.arraycopy(packet, 40, iv, 0, iv.length);
-            }
-            return new Stream(key, iv);
-        } finally {
-            java.util.Arrays.fill(key, (byte) 0);
-            java.util.Arrays.fill(iv, (byte) 0);
-        }
+        return new Stream(createHandshake(packet, reverse));
     }
 
     static void encryptHandshakeTail(Stream stream, byte[] packet) {
@@ -37,6 +23,7 @@ public final class NativeCrypto {
         java.util.Arrays.fill(encrypted, (byte) 0);
     }
 
+    private static native long createHandshake(byte[] packet, boolean reverse);
     private static native long create(byte[] key, byte[] iv);
     private static native byte[] apply(long handle, byte[] input);
     private static native void release(long handle);
@@ -72,7 +59,7 @@ public final class NativeCrypto {
 
     private static <T> T withPair(Stream decrypt, Stream encrypt, byte[] input, int length, byte[] plain, PairOperation<T> operation) {
         if (decrypt == encrypt) throw new IllegalStateException("Нужны два разных потока");
-        // Both layers lock in creation-handle order, regardless of the direction of traffic.
+
         Stream first = decrypt.order < encrypt.order ? decrypt : encrypt;
         Stream second = first == decrypt ? encrypt : decrypt;
         synchronized (first) {
@@ -88,7 +75,7 @@ public final class NativeCrypto {
                     return result;
                 } finally {
                     if (!complete) {
-                        // A failed native operation may have advanced one cipher.
+
                         first.close();
                         second.close();
                     }
@@ -102,7 +89,11 @@ public final class NativeCrypto {
         private long handle;
 
         Stream(byte[] key, byte[] iv) {
-            handle = create(key, iv);
+            this(create(key, iv));
+        }
+
+        private Stream(long id) {
+            handle = id;
             if (handle == 0) throw new IllegalStateException("Не удалось создать шифрование");
             order = handle;
         }

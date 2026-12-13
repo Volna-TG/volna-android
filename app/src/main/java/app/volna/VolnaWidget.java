@@ -56,7 +56,7 @@ public final class VolnaWidget extends AppWidgetProvider {
  private static void render(Context context, AppWidgetManager manager, int id, Bundle dimensions, boolean force) {
   Configuration configuration = context.getResources().getConfiguration();
   float extraScale = Math.max(0f, configuration.fontScale - 1f);
-  // Keep the profile and Telegram available on wide widgets with less vertical room.
+
   int wideWidth = 216 + Math.round(44 * extraScale);
   int wideHeight = 90 + Math.round(17 * extraScale);
   int wideTitleHeight = 108 + Math.round(36 * extraScale);
@@ -145,7 +145,7 @@ public final class VolnaWidget extends AppWidgetProvider {
    layouts.put(new SizeF(wideWidth, wideTitleHeight), wideWithTitle);
    views = new RemoteViews(layouts);
   } else {
-   // Legacy options expose portrait width with landscape height, and the opposite pair for landscape.
+
    RemoteViews portrait = titlePortrait ? (widePortrait ? wideWithTitle : compactWithTitle) : (widePortrait ? wide : compact);
    RemoteViews landscape = titleLandscape ? (wideLandscape ? wideWithTitle : compactWithTitle) : (wideLandscape ? wide : compact);
    views = portrait == landscape ? portrait : new RemoteViews(landscape, portrait);

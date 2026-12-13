@@ -27,15 +27,23 @@ internal class WinterSnow(context: Context, color: Int, private val clock: Clock
 
     private val paint = Paint(Paint.ANTI_ALIAS_FLAG).apply { this.color = color }
     private val density = resources.displayMetrics.density
-    private val random = Random(127)
-    private val flakes = Array(14) {
-        Flake(random.nextFloat(), random.nextFloat(), 0.75f + random.nextFloat() * 1.25f,
-            7f + random.nextFloat() * 10f)
+    private val flakes = Random(127).let { random ->
+        FloatArray(14 * 4) { index ->
+            val value = random.nextFloat()
+            when (index % 4) {
+                2 -> 0.75f + value * 1.25f
+                3 -> 7f + value * 10f
+                else -> value
+            }
+        }
     }
     private var appearingSince = 0L
     private var enabled = false
-
-    private class Flake(val x: Float, val phase: Float, val radius: Float, val speed: Float)
+    private var framePending = false
+    private val nextFrame = Runnable {
+        framePending = false
+        invalidate()
+    }
 
     init {
         setWillNotDraw(false)
@@ -64,8 +72,15 @@ internal class WinterSnow(context: Context, color: Int, private val clock: Clock
         super.onDetachedFromWindow()
     }
 
+    fun elapsedMillis(): Long = if (appearingSince == 0L) clock.elapsed
+        else clock.elapsed + (SystemClock.uptimeMillis() - appearingSince)
+
     private fun pauseClock() {
-        if (appearingSince != 0L) clock.elapsed += SystemClock.uptimeMillis() - appearingSince
+        if (framePending) {
+            removeCallbacks(nextFrame)
+            framePending = false
+        }
+        clock.elapsed = elapsedMillis()
         appearingSince = 0
     }
 
@@ -75,16 +90,24 @@ internal class WinterSnow(context: Context, color: Int, private val clock: Clock
         val now = SystemClock.uptimeMillis()
         if (appearingSince == 0L) appearingSince = now
         val elapsed = clock.elapsed + now - appearingSince
-        if (elapsed >= 12_000L) return
+        if (elapsed >= 12_000L) {
+            pauseClock()
+            return
+        }
         val seconds = elapsed / 1000f
         val fade = minOf(1f, elapsed / 650f, (12_000L - elapsed) / 1700f)
-        for (flake in flakes) {
-            val radius = flake.radius * density
-            val y = (flake.phase * height + seconds * flake.speed * density) % height
-            val x = flake.x * width + seconds * flake.radius * density
-            paint.alpha = (fade * (66 + flake.radius * 25)).toInt()
+        for (i in flakes.indices step 4) {
+            val size = flakes[i + 2]
+            val radius = size * density
+            val y = (flakes[i + 1] * height + seconds * flakes[i + 3] * density) % height
+            val x = flakes[i] * width + seconds * size * density
+            paint.alpha = (fade * (66 + size * 25)).toInt()
             canvas.drawCircle(x % width, y, radius, paint)
         }
-        postInvalidateDelayed(64L)
+        requestFrame()
+    }
+
+    private fun requestFrame() {
+        if (!framePending) framePending = postDelayed(nextFrame, 64L)
     }
 }

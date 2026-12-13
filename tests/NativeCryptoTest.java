@@ -101,7 +101,38 @@ public final class NativeCryptoTest {
     }
 
     public static void main(String[] args) throws Exception {
+        byte[] raw = new byte[64];
+        byte[] secret = new byte[16];
+        for (int i = 0; i < 56; i++) raw[i] = (byte) i;
+        for (int i = 0; i < secret.length; i++) secret[i] = (byte) i;
+        java.nio.ByteBuffer.wrap(raw).putLong(56, 0x7fb7a7ada1f493dbL);
+        if (!Arrays.equals(NativeCrypto.parseHandshake(raw, secret), new int[]{1000, 1, 0xdddddddd}))
+            throw new AssertionError("JNI handshake mismatch");
+        if (NativeCrypto.parseHandshake(raw, new byte[15]) != null)
+            throw new AssertionError("Invalid secret length");
         verifyHandshakeStreams();
+        for (int length : new int[]{0, 1, 63, 65, 4096}) {
+            try (NativeCrypto.Stream unexpected = NativeCrypto.handshakeStream(new byte[length], false)) {
+                throw new AssertionError("Wrong length accepted");
+            } catch (IllegalArgumentException expected) { }
+        }
+        java.util.Random random = new java.util.Random(71210);
+        for (int i = 0; i < 1024; i++) {
+            byte[] init = new byte[64];
+            random.nextBytes(init);
+            byte[] seed = new byte[48];
+            boolean reverse = i % 2 == 0;
+            for (int j = 0; j < seed.length; j++) seed[j] = init[reverse ? 55 - j : j + 8];
+            Cipher reference = reference(Arrays.copyOf(seed, 32), Arrays.copyOfRange(seed, 32, 48));
+            try (NativeCrypto.Stream actual = NativeCrypto.handshakeStream(init, reverse)) {
+                Arrays.fill(init, (byte) 0);
+                for (int size : new int[]{1, 63, 64, 65, 257}) {
+                    byte[] data = new byte[size];
+                    random.nextBytes(data);
+                    requireEqual(reference.update(data), actual.update(data), "random stream " + i);
+                }
+            }
+        }
         byte[] clientKey = new byte[32];
         byte[] upstreamKey = new byte[32];
         byte[] iv = new byte[16];

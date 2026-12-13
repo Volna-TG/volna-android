@@ -9,7 +9,7 @@ import android.util.Base64;
 import org.json.JSONObject;
 import javax.net.ssl.HttpsURLConnection;
 import java.io.*;
-import java.net.URL;
+import java.net.SocketTimeoutException;
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.security.PublicKey;
@@ -41,7 +41,6 @@ final class Updates {
     }
 
     private static final String DIRECTORY = "/updates/stable/";
-    private static final String MANIFEST = "release.json";
     private static final int MANIFEST_LIMIT = 64 * 1024;
     static final String APK_NAME = "volna-update.apk";
 
@@ -71,10 +70,18 @@ final class Updates {
     }
 
     static Release check(Context context) throws Exception {
-        ByteArrayOutputStream output = new ByteArrayOutputStream();
+        return check(context, true);
+    }
+
+    static Release checkForNotification(Context context) throws Exception {
+        return check(context, false);
+    }
+
+    private static Release check(Context context, boolean selectPatch) throws Exception {
         String origin = site(context);
-        downloadFrom(origin, DIRECTORY + MANIFEST, MANIFEST_LIMIT, -1, output, null);
-        JSONObject envelope = new JSONObject(new String(output.toByteArray(), StandardCharsets.UTF_8));
+        byte[] data = UpdateSources.manifest(origin, UpdateSources.hasMirror(origin),
+                (url, github, size, out) -> downloadFrom(url, github, MANIFEST_LIMIT, size, out, null));
+        JSONObject envelope = new JSONObject(new String(data, StandardCharsets.UTF_8));
         byte[] payload = Base64.decode(envelope.getString("payload"), Base64.NO_WRAP);
         byte[] signature = Base64.decode(envelope.getString("signature"), Base64.NO_WRAP);
         PackageManager pm = context.getPackageManager();
@@ -83,15 +90,21 @@ final class Updates {
         JSONObject release = new JSONObject(new String(payload, StandardCharsets.UTF_8));
         if (release.getInt("schema") != 1) throw new IOException("Unsupported release");
         if (release.getLong("versionCode") <= code(local)) return null;
+        File localApk = selectPatch && context.getApplicationInfo().splitSourceDirs == null
+                ? new File(context.getApplicationInfo().sourceDir) : null;
+        return selectRelease(origin, release, localApk);
+    }
+
+    static Release selectRelease(String origin, JSONObject release, File localApk) throws Exception {
         JSONObject patches = release.getJSONObject("patches");
-        JSONObject patch = patches.length() > 0 && context.getApplicationInfo().splitSourceDirs == null
-                ? patches.optJSONObject(hash(new File(context.getApplicationInfo().sourceDir))) : null;
+        JSONObject patch = localApk != null && patches.length() > 0
+                ? patches.optJSONObject(hash(localApk)) : null;
         return new Release(origin, release, patch);
     }
 
     static JSONObject catalog(Context context, String origin) throws Exception {
         ByteArrayOutputStream out = new ByteArrayOutputStream();
-        downloadFrom(origin, DIRECTORY + "profiles.json", MANIFEST_LIMIT, -1, out, null);
+        downloadFrom(origin + DIRECTORY + "profiles.json", false, MANIFEST_LIMIT, -1, out, null);
         JSONObject envelope = new JSONObject(out.toString("UTF-8"));
         String content = envelope.getString("catalog");
         PackageInfo local = context.getPackageManager().getPackageInfo(context.getPackageName(), signingFlag());
@@ -108,60 +121,92 @@ final class Updates {
         verifier.initVerify(key);
         verifier.update((purpose + "\0").getBytes(StandardCharsets.UTF_8));
         verifier.update(payload);
-        if (!verifier.verify(signature)) throw new IOException("Invalid release signature");
+        if (!verifier.verify(signature)) throw new UpdateSources.IntegrityFailure();
     }
 
     interface Progress {
+        void fallbackToApk();
+        void mirror();
         void downloading(int percent);
         void verifying();
     }
 
+    static void clean(File directory, boolean keep) throws IOException {
+        File[] entries = directory.listFiles();
+        if (entries != null) for (File file : entries) {
+            String name = file.getName();
+            if (file.isFile() && ((name.startsWith("patch-") && name.endsWith(".vlp"))
+                    || (name.startsWith("build-") && name.endsWith(".apk")))) file.delete();
+        }
+        File target = new File(directory, APK_NAME);
+        if (!keep && target.isFile() && !target.delete())
+            throw new FileNotFoundException("Cannot replace old APK");
+    }
+
+    private static boolean patchFits(Context context, File directory, Release release) {
+        android.os.storage.StorageManager storage = context.getSystemService(android.os.storage.StorageManager.class);
+        if (storage == null) return true;
+        try {
+            long available = storage.getAllocatableBytes(storage.getUuidForPath(directory));
+            return available <= 0 || available >= release.apkSize + release.patchSize;
+        } catch (IOException | RuntimeException unavailable) {
+            return true;
+        }
+    }
+
     static synchronized void prepare(Context context, Release release, Progress progress) throws Exception {
         File directory = new File(context.getCacheDir(), "updates");
-        if (!directory.isDirectory() && !directory.mkdirs()) throw new IOException();
+        if (!directory.isDirectory() && !directory.mkdirs()) throw new FileNotFoundException();
         File target = apk(context);
-        if (target.isFile() && release.apkHash.equals(hash(target))) return;
-        File patch = release.patchHash == null ? null : File.createTempFile("patch-", ".vlp", directory);
-        try {
-            File rebuilt = File.createTempFile("build-", ".apk", directory);
-            try {
-                boolean rebuiltFromPatch = false;
-                if (patch != null) try {
-                    try (OutputStream stream = new FileOutputStream(patch)) {
-                        downloadFrom(release.origin, release.path, release.patchSize, release.patchSize, stream, progress);
-                    }
-                    progress.verifying();
-                    if (!release.patchHash.equals(hash(patch))) throw new IOException("Patch digest mismatch");
-                    ApkPatch.apply(new File(context.getApplicationInfo().sourceDir), patch, rebuilt, release.apkSize);
-                    rebuiltFromPatch = release.apkHash.equals(hash(rebuilt));
-                } catch (InterruptedIOException cancelled) {
-                    if (Thread.currentThread().isInterrupted()) throw cancelled;
-                } catch (IOException invalidPatch) {
-                    // A missing or damaged patch can be replaced by the signed full APK.
-                }
-                if (!rebuiltFromPatch) {
-                    if (Thread.currentThread().isInterrupted()) throw new InterruptedIOException();
-                    try (OutputStream stream = new FileOutputStream(rebuilt)) {
-                        downloadFrom(release.origin, "/volna-" + release.version + ".apk",
-                                release.apkSize, release.apkSize, stream, progress);
-                    }
-                    progress.verifying();
-                }
-                if (!rebuiltFromPatch && !release.apkHash.equals(hash(rebuilt))) throw new IOException("APK digest mismatch");
-                PackageManager pm = context.getPackageManager();
-                PackageInfo candidate = pm.getPackageArchiveInfo(rebuilt.getPath(), signingFlag());
-                PackageInfo current = pm.getPackageInfo(context.getPackageName(), signingFlag());
-                if (candidate == null || !current.packageName.equals(candidate.packageName)
-                        || code(candidate) != release.code || code(candidate) <= code(current)
-                        || !MessageDigest.isEqual(signer(current), signer(candidate)))
-                    throw new IOException("APK identity mismatch");
-                android.system.Os.rename(rebuilt.getPath(), target.getPath());
-            } finally {
-                rebuilt.delete();
-            }
-        } finally {
-            if (patch != null) patch.delete();
+        boolean cached = target.isFile() && target.length() == release.apkSize && release.apkHash.equals(hash(target));
+        clean(directory, cached);
+        if (cached) {
+            verifyApk(context, release, target);
+            return;
         }
+        File rebuilt = File.createTempFile("build-", ".apk", directory);
+        try {
+            boolean rebuiltFromPatch = false;
+            if (release.patchHash != null) {
+                if (patchFits(context, directory, release)) {
+                    File patch = File.createTempFile("patch-", ".vlp", directory);
+                    try {
+                        try (OutputStream stream = new FileOutputStream(patch)) {
+                            downloadFrom(release.origin + release.path, false, release.patchSize, release.patchSize, stream, progress);
+                        }
+                        progress.verifying();
+                        if (!release.patchHash.equals(hash(patch))) throw new UpdateSources.IntegrityFailure();
+                        ApkPatch.apply(new File(context.getApplicationInfo().sourceDir), patch, rebuilt, release.apkSize);
+                        rebuiltFromPatch = release.apkHash.equals(hash(rebuilt));
+                    } catch (IOException failedPatch) {
+                        if (Thread.currentThread().isInterrupted()) throw new InterruptedIOException();
+                    } finally {
+                        patch.delete();
+                    }
+                }
+            }
+            if (!rebuiltFromPatch) {
+                if (Thread.currentThread().isInterrupted()) throw new InterruptedIOException();
+                if (release.patchHash != null) progress.fallbackToApk();
+                UpdateSources.apk(release, rebuilt, UpdateSources.hasMirror(release.origin),
+                        (url, github, size, out) -> downloadFrom(url, github, size, size, out, progress), progress);
+            }
+            if (Thread.currentThread().isInterrupted()) throw new InterruptedIOException();
+            verifyApk(context, release, rebuilt);
+            android.system.Os.rename(rebuilt.getPath(), target.getPath());
+        } finally {
+            rebuilt.delete();
+        }
+    }
+
+    private static void verifyApk(Context context, Release release, File file) throws Exception {
+        PackageManager pm = context.getPackageManager();
+        PackageInfo candidate = pm.getPackageArchiveInfo(file.getPath(), signingFlag());
+        PackageInfo current = pm.getPackageInfo(context.getPackageName(), signingFlag());
+        if (candidate == null || !current.packageName.equals(candidate.packageName)
+                || code(candidate) != release.code || code(candidate) <= code(current)
+                || !MessageDigest.isEqual(signer(current), signer(candidate)))
+            throw new UpdateSources.IntegrityFailure();
     }
 
     static File apk(Context context) { return new File(context.getCacheDir(), "updates/" + APK_NAME); }
@@ -181,7 +226,7 @@ final class Updates {
     private static byte[] signer(PackageInfo pkg) throws IOException {
         android.content.pm.Signature[] signatures = Build.VERSION.SDK_INT >= 28
                 ? (pkg.signingInfo == null ? null : pkg.signingInfo.getApkContentsSigners()) : pkg.signatures;
-        if (signatures == null || signatures.length != 1) throw new IOException("Missing APK signer");
+        if (signatures == null || signatures.length != 1) throw new UpdateSources.IntegrityFailure();
         return signatures[0].toByteArray();
     }
 
@@ -190,7 +235,7 @@ final class Updates {
         return Build.VERSION.SDK_INT >= 28 ? pkg.getLongVersionCode() : pkg.versionCode;
     }
 
-    private static String hash(File file) throws Exception {
+    static String hash(File file) throws Exception {
         MessageDigest digest = MessageDigest.getInstance("SHA-256");
         try (InputStream in = new FileInputStream(file)) {
             byte[] buffer = new byte[65536];
@@ -199,23 +244,24 @@ final class Updates {
                 digest.update(buffer, 0, n);
             }
         }
+        return hex(digest.digest());
+    }
+
+    static String hex(byte[] bytes) {
         StringBuilder hex = new StringBuilder(64);
-        for (byte b : digest.digest()) {
+        for (byte b : bytes) {
             hex.append(Character.forDigit((b >>> 4) & 15, 16)).append(Character.forDigit(b & 15, 16));
         }
         return hex.toString();
     }
 
-    private static void downloadFrom(String site, String name, long limit, long expected, OutputStream out, Progress progress) throws Exception {
-        HttpsURLConnection connection = (HttpsURLConnection) new URL(site + name).openConnection();
-        connection.setUseCaches(false);
-        connection.setInstanceFollowRedirects(false);
-        connection.setConnectTimeout(5000);
-        connection.setReadTimeout(7000);
-        connection.setRequestProperty("Accept-Encoding", "identity");
-        long deadline = SystemClock.elapsedRealtime() + (progress == null ? 12000 : 90000);
+    private static void downloadFrom(String url, boolean github, long limit, long expected, OutputStream out, Progress progress) throws Exception {
+        long deadline = SystemClock.elapsedRealtime() + (progress == null ? 12000 : 1200000);
+        HttpsURLConnection connection = UpdateSources.connect(url, github, progress == null);
         try {
-            if (connection.getResponseCode() != 200) throw new IOException();
+            String type = connection.getContentType();
+            if (type != null && type.regionMatches(true, 0, "text/html", 0, 9))
+                throw new UpdateSources.NetworkFailure("Вместо файла сервер вернул веб-страницу. Попробуй другую сеть.");
             long length = connection.getContentLengthLong();
             if (length > limit || (expected >= 0 && length >= 0 && length != expected)) throw new IOException();
             try (InputStream in = connection.getInputStream()) {
@@ -223,8 +269,8 @@ final class Updates {
                 long count = 0;
                 int percent = -1;
                 for (int n; (n = in.read(bytes)) != -1;) {
-                    if (Thread.currentThread().isInterrupted() || SystemClock.elapsedRealtime() > deadline)
-                        throw new InterruptedIOException();
+                    if (Thread.currentThread().isInterrupted()) throw new InterruptedIOException();
+                    if (SystemClock.elapsedRealtime() > deadline) throw new SocketTimeoutException();
                     count += n;
                     if (count > limit) throw new IOException("Update too large");
                     out.write(bytes, 0, n);
@@ -233,7 +279,7 @@ final class Updates {
                         if (current != percent) progress.downloading(percent = current);
                     }
                 }
-                if (expected >= 0 && expected != count) throw new IOException("Incomplete update");
+                if (expected >= 0 && expected != count) throw new UpdateSources.NetworkFailure("Файл загрузился не полностью. Повтори загрузку.");
             }
         } finally {
             connection.disconnect();

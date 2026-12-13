@@ -38,7 +38,10 @@ class MainActivity : Activity() {
     private var winterSnow: WinterSnow? = null
     private var openingTelegram = false
     private var telegramDeadline = 0L
-    private var lastState = ""
+    private var lastStage: ConnectionStage? = null
+    private var lastConnected = false
+    private var lastPaused = false
+    private var lastBackup = false
     private var dark = false
     private var background = 0
     private var surface = 0
@@ -56,7 +59,9 @@ class MainActivity : Activity() {
     private var errorAction: TextView? = null
     private var selectedRoute: TextView? = null
     private var telegramButton: LinearLayout? = null
+    private val renderPending = java.util.concurrent.atomic.AtomicBoolean()
     private val renderConnection = Runnable {
+        renderPending.set(false)
         if (visible) {
             updateConnection()
             if (openingTelegram && LinkService.live?.isRunning() == true) {
@@ -66,8 +71,7 @@ class MainActivity : Activity() {
         }
     }
     private val connectionChanged = Runnable {
-        handler.removeCallbacks(renderConnection)
-        handler.post(renderConnection)
+        if (renderPending.compareAndSet(false, true) && !handler.post(renderConnection)) renderPending.set(false)
     }
     private val telegramTimeout = Runnable {
         if (!visible) return@Runnable
@@ -97,8 +101,12 @@ class MainActivity : Activity() {
         if (showConnection) intent.action = null
         page = if (showConnection) 0 else state?.getInt("page", 0) ?: 0
         notificationPromptHandled = state?.getBoolean("notification_prompt_handled") ?: false
-        Prefs.get(this).edit().remove("vless_profile").remove("builtin_route").apply()
+        val prefs = Prefs.get(this)
+        if (prefs.contains("vless_profile") || prefs.contains("builtin_route")) {
+            prefs.edit().remove("vless_profile").remove("builtin_route").apply()
+        }
         java.io.File(noBackupFilesDir, "xray-runtime.json").delete()
+        snowClock.elapsed = state?.getLong("snow_elapsed") ?: 0L
         screen = FrameLayout(this)
         setContentView(screen)
         applyPalette()
@@ -170,7 +178,9 @@ class MainActivity : Activity() {
         visible = false
         winterSnow?.setPlaying(false)
         handler.removeCallbacks(telegramTimeout)
+        LinkService.removeListener(connectionChanged)
         handler.removeCallbacks(renderConnection)
+        renderPending.set(false)
         updateWave?.end()
         screenAnimation?.end()
         powerIcon?.let { image ->
@@ -180,7 +190,6 @@ class MainActivity : Activity() {
             }
         }
         brandTaps = 0
-        LinkService.removeListener(connectionChanged)
         super.onPause()
     }
 
@@ -226,6 +235,7 @@ class MainActivity : Activity() {
 
     override fun onSaveInstanceState(out: Bundle) {
         out.putInt("page", page)
+        out.putLong("snow_elapsed", winterSnow?.elapsedMillis() ?: snowClock.elapsed)
         if (lessonDialog?.isShowing == true) lesson?.let {
             out.putBoolean("guide_import", it.importing)
             out.putInt("guide_index", it.index)
@@ -336,7 +346,7 @@ class MainActivity : Activity() {
     private fun render(direction: Int = 0, revealTheme: Boolean = false, scrollY: Int = 0) {
         screenAnimation?.cancel()
         val previous = screen.getChildAt(0)
-        lastState = ""
+        lastStage = null
         stateText = null
         statusChip = null
         supportingText = null
@@ -392,7 +402,7 @@ class MainActivity : Activity() {
             val item = column().apply {
                 minimumHeight = dp(62); gravity = Gravity.CENTER; setPadding(0, dp(8), 0, dp(8)); background = ripple(if (index == page) tint else surface, 16)
                 contentDescription = if (index == 0) "Подключение" else "Настройки"
-                id = 3000 + index
+                id = if (index == 0) R.id.tab_connection else R.id.tab_settings
             }
             add(item, icon(if (index == 0) R.drawable.ic_link else R.drawable.ic_sliders_horizontal, if (index == page) accent else muted, 22), lp(dp(22), dp(22)))
             space(item, 5); add(item, text(if (index == 0) "Подключение" else "Настройки", 12f, if (index == page) accent else muted, if (index == page) 600 else 450).apply { gravity = Gravity.CENTER }, lp(-2, -2))
@@ -405,7 +415,7 @@ class MainActivity : Activity() {
         updateConnection()
         val next = root
         if (scrollY > 0) scroll.post { scroll.scrollTo(0, scrollY) }
-        if (previous == null || !motionEnabled() || (direction == 0 && !revealTheme)) {
+        if (previous == null || !visible || (direction == 0 && !revealTheme) || !motionEnabled()) {
             screen.removeAllViews()
             screen.addView(next)
             return
@@ -421,7 +431,7 @@ class MainActivity : Activity() {
             next.translationX = distance
         }
         val clip = if (revealTheme) android.graphics.Rect(0, 0, width, revealHeight) else null
-        screenAnimation = ValueAnimator.ofFloat(0f, 1f).apply {
+        val transition = ValueAnimator.ofFloat(0f, 1f).apply {
             duration = if (revealTheme) 380L else 270L
             interpolator = easing
             addUpdateListener {
@@ -441,11 +451,12 @@ class MainActivity : Activity() {
                     next.alpha = 1f
                     next.translationX = 0f
                     screen.removeView(previous)
-                    screenAnimation = null
+                    if (screenAnimation === animation) screenAnimation = null
                 }
             })
-            start()
         }
+        screenAnimation = transition
+        transition.start()
     }
 
     private fun refreshPage() = render(scrollY = pageScroll.scrollY)
@@ -465,7 +476,7 @@ class MainActivity : Activity() {
         supportingText = text("Включите соединение, затем откройте Telegram.", 14f, muted).apply { gravity = Gravity.CENTER; maxWidth = dp(300) }
         add(hero, supportingText!!); space(hero, 24)
         actionButton = FrameLayout(this).apply {
-            id = 1001; background = ripple(tint, 40, if (dark) line else color("#D8E3FF")); elevation = dp(1).toFloat()
+            id = R.id.proxy_toggle; background = ripple(tint, 40, if (dark) line else color("#D8E3FF")); elevation = dp(1).toFloat()
             contentDescription = "Подключиться"
         }
         powerIcon = icon(R.drawable.ic_power, accent, 48)
@@ -493,7 +504,7 @@ class MainActivity : Activity() {
         add(route, routeTexts, lp(0, -2).apply { weight = 1f; leftMargin = dp(12) })
         route.addView(icon(R.drawable.ic_chevron_right, muted, 20)); respond(route) { chooseRoute() }; add(content, route)
         space(content, 12)
-        telegramButton = row().apply { minimumHeight = dp(58); gravity = Gravity.CENTER; setPadding(dp(16), dp(17), dp(16), dp(17)); background = ripple(if (dark) color("#3468CE") else color("#285CE8"), 18); id = 1002; contentDescription = "Открыть Telegram" }
+        telegramButton = row().apply { minimumHeight = dp(58); gravity = Gravity.CENTER; setPadding(dp(16), dp(17), dp(16), dp(17)); background = ripple(if (dark) color("#3468CE") else color("#285CE8"), 18); id = R.id.open_telegram; contentDescription = "Открыть Telegram" }
         telegramButton!!.addView(icon(R.drawable.ic_send, Color.WHITE, 20))
         add(telegramButton!!, text("Открыть Telegram", 15f, Color.WHITE, 600).apply { gravity = Gravity.CENTER }, lp(-2, -2).apply { leftMargin = dp(10) })
         respond(telegramButton!!) { openTelegram() }; add(content, telegramButton!!)
@@ -1114,10 +1125,20 @@ class MainActivity : Activity() {
                         showDeferredUpdate()
                     }
                 }.onFailure {
-                    if (manual) modal("Обновление недоступно", "Проверь подключение к интернету и попробуй ещё раз.")
+                    if (manual) updateFailure("Обновление недоступно", it, origin)
                 }
             }
         }
+    }
+
+    private fun updateFailure(title: String, error: Throwable?, origin: String) {
+        val link = if (UpdateSources.hasMirror(origin) && !UpdateSources.noSpace(error))
+            ModalAction("Открыть GitHub") {
+                try { startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(UpdateSources.RELEASES))) }
+                catch (_: ActivityNotFoundException) { toast("Не удалось открыть браузер") }
+            } else null
+        modal(title, UpdateSources.message(error),
+            primary = ModalAction("Повторить") { checkUpdates(true) }, secondary = link)
     }
 
     private fun showUpdate(release: Updates.Release) {
@@ -1140,24 +1161,31 @@ class MainActivity : Activity() {
             add(body, text("Размер загрузки · $size", 14f, muted, 500))
         }
         if (motionEnabled()) {
-            updateWave = ValueAnimator.ofFloat(.18f, 1f).apply {
+            val animation = ValueAnimator.ofFloat(.18f, 1f).apply {
                 duration = 2900
                 interpolator = android.view.animation.LinearInterpolator()
                 addUpdateListener { wave.seek(it.animatedValue as Float) }
-                start()
+                addListener(object : android.animation.AnimatorListenerAdapter() {
+                    override fun onAnimationEnd(animation: android.animation.Animator) {
+                        if (updateWave === animation) updateWave = null
+                    }
+                })
             }
+            updateWave = animation
+            animation.start()
         }
     }
 
     private fun downloadUpdate(release: Updates.Release) {
         if (updateBusy) return
         updateBusy = true
+        var usingPatch = release.patchSize > 0
         val bar = ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal).apply {
             max = 100
             progressTintList = ColorStateList.valueOf(accent)
             progressBackgroundTintList = ColorStateList.valueOf(line)
         }
-        val phase = text(if (release.patchSize > 0) "Загрузка патча" else "Загрузка APK", 14f, muted)
+        val phase = text(if (usingPatch) "Загрузка патча" else "Загрузка APK", 14f, muted)
         val amount = text("0%", 14f, accent, 600)
         var task: java.util.concurrent.Future<*>? = null
         var cancelled = false
@@ -1181,17 +1209,34 @@ class MainActivity : Activity() {
         task = updateWorker.submit {
             val result = runCatching {
                 Updates.prepare(app, release, object : Updates.Progress {
+                    override fun fallbackToApk() = runOnUiThread {
+                        usingPatch = false
+                        if (progress.isShowing) {
+                            phase.setText(R.string.download_apk)
+                            bar.setProgress(0, false)
+                            amount.text = "0%"
+                        }
+                    }
+
+                    override fun mirror() = runOnUiThread {
+                        if (progress.isShowing) {
+                            phase.setText(R.string.download_github)
+                            bar.setProgress(0, false)
+                            amount.text = "0%"
+                        }
+                    }
+
                     override fun downloading(percent: Int) = runOnUiThread {
                         if (progress.isShowing) {
-                            bar.setProgress(percent, motionEnabled())
-                            amount.text = "$percent%"
+                            bar.setProgress(percent, visible && motionEnabled())
+                            amount.text = getString(R.string.download_percent, percent)
                         }
                     }
 
                     override fun verifying() = runOnUiThread {
                         if (progress.isShowing) {
-                            phase.text = if (release.patchSize > 0) "Собираем и проверяем APK" else "Проверяем APK"
-                            bar.setProgress(100, motionEnabled())
+                            phase.text = if (usingPatch) "Собираем и проверяем APK" else "Проверяем APK"
+                            bar.setProgress(100, visible && motionEnabled())
                             amount.text = ""
                         }
                     }
@@ -1207,7 +1252,7 @@ class MainActivity : Activity() {
                     readyToInstall = true
                     showDeferredUpdate()
                 } else if (visible && activeDialog == null) {
-                    modal("Не удалось подготовить обновление", "Проверь связь и свободное место, затем попробуй ещё раз.")
+                    updateFailure("Не удалось подготовить обновление", result.exceptionOrNull(), release.origin)
                 }
             }
         }
@@ -1243,10 +1288,12 @@ class MainActivity : Activity() {
         val uri = Uri.parse("content://${packageName}.updates/${Updates.APK_NAME}")
         val install = Intent(Intent.ACTION_VIEW).apply {
             setDataAndType(uri, "application/vnd.android.package-archive")
+            clipData = ClipData.newRawUri("Волна", uri)
             addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
         }
         try { startActivity(install) }
         catch (_: ActivityNotFoundException) { toast("Не удалось открыть установщик Android") }
+        catch (_: SecurityException) { toast("Android запретил запуск установщика. Проверь разрешение на установку.") }
     }
 
     private fun settingsPage() {
@@ -1279,6 +1326,8 @@ class MainActivity : Activity() {
             Profiles.backup(this)?.takeUnless { it.id == Profiles.selected(this)?.id }?.name ?: "Выключен", ::chooseBackup)
         divider(connection); toggle(connection, R.drawable.ic_refresh_cw, "Перебирать профили",
             "Если резерв не отвечает, пробовать другие профили из списка", "rotate_profiles", false)
+        divider(connection); settingRow(connection, R.drawable.ic_wifi, "Диагностика прокси",
+            "Последняя попытка подключения", ::proxyDiagnostics)
         val port = Prefs.localPort(this)
         divider(connection); settingRow(connection, R.drawable.ic_link, "Порт прокси",
             if (port == 0) "Выберется при запуске" else port.toString(), ::chooseLocalPort)
@@ -1317,6 +1366,23 @@ class MainActivity : Activity() {
         divider(support); settingRow(support, R.drawable.ic_send, "Telegram проекта", "@TgUnlock2026") { openProjectTelegram() }
         space(content, 24); add(content, text("Волна ${Updates.version(this)}", 13f, muted, 550).apply { gravity = Gravity.CENTER })
     }
+    private fun proxyDiagnostics() {
+        val detail = when (LinkService.live?.lastProxyStep()) {
+            null -> "Прокси не запущен. Включи его на главном экране."
+            LocalProxy.Step.WAITING -> "Запросов ещё не было. Открой Telegram из этой версии «Волны» и подтверди SOCKS5. Проверь, что выбрана новая запись."
+            LocalProxy.Step.ACCEPTED -> "Локальное соединение было, но запрос SOCKS5 не получен. Проверь, что выбран SOCKS5."
+            LocalProxy.Step.CREDENTIALS -> "Запрос SOCKS5 получен. Данные для входа ещё не приняты."
+            LocalProxy.Step.REJECTED -> "Прокси отклонил вход. Открой Telegram из этой версии «Волны» и подтверди новую запись SOCKS5."
+            LocalProxy.Step.AUTHENTICATED -> "Пароль принят. Запрос на подключение ещё не получен или не распознан."
+            LocalProxy.Step.UNSUPPORTED -> "Пароль принят. «Стандарт» не распознал адрес или порт Telegram. Попробуй другой профиль."
+            LocalProxy.Step.ROUTING -> "Пароль принят. Соединение с выбранным маршрутом пока не подтверждено."
+            LocalProxy.Step.FAILED -> "Прокси не смог открыть соединение. Повтори попытку или выбери другой профиль."
+            LocalProxy.Step.HANDSHAKE -> "Маршрут открыт. Начальные данные Telegram ещё не получены или не распознаны."
+            LocalProxy.Step.FORWARDED -> "Запрос передан дальше. Получение ответа можно проверить по статусу на главном экране."
+        }
+        modal("Последняя попытка", detail, primary = ModalAction("Открыть Telegram", ::openTelegram))
+    }
+
     private fun showPassword() {
         modal("Пароль SOCKS5",
             "Пароль свой у каждой установки. Смена профиля, порта и обновление приложения его сохраняют. После очистки данных или переустановки создаётся новый пароль.",
@@ -1472,7 +1538,7 @@ class MainActivity : Activity() {
             show = {
                 val step = flow.current
                 val position = flow.index
-                progress.text = "Шаг ${position + 1} из ${flow.size}"
+                progress.text = getString(R.string.guide_progress, position + 1, flow.size)
                 if (resources.configuration.fontScale > 1.25f) {
                     replay.text = ""
                     replay.compoundDrawablePadding = 0
@@ -1665,11 +1731,16 @@ class MainActivity : Activity() {
                 ?: Prefs.get(this).getString("last_error", "")?.takeIf { it.isNotBlank() }
                 ?: "Проверьте выбранный профиль."
         }
-        val code = "${stage.name}|${service != null}|${service?.paused}|$backup|$detail"
-        if (lastState == code) return
-        val animateState = lastState.isNotEmpty() && !lastState.startsWith(stage.name + "|") && motionEnabled()
+        val connected = service != null
+        val paused = service?.paused == true
+        if (lastStage == stage && lastConnected == connected && lastPaused == paused &&
+            lastBackup == backup && supportingText?.text == detail) return
+        val animateState = visible && lastStage != null && lastStage != stage && motionEnabled()
         val playWave = stage == ConnectionStage.STARTING && animateState
-        lastState = code
+        lastStage = stage
+        lastConnected = connected
+        lastPaused = paused
+        lastBackup = backup
         stateText?.text = if (stage == ConnectionStage.OFF) "Готово к работе" else stage.label
         supportingText?.text = detail
         statusChip?.text = when {
@@ -1688,7 +1759,9 @@ class MainActivity : Activity() {
             val wave = stage == ConnectionStage.STARTING
             val size = dp(if (wave) 88 else 48)
             image.imageTintList = if (wave) null else ColorStateList.valueOf(accent)
-            image.layoutParams = FrameLayout.LayoutParams(size, size, Gravity.CENTER)
+            if (image.layoutParams.width != size || image.layoutParams.height != size) {
+                image.layoutParams = FrameLayout.LayoutParams(size, size, Gravity.CENTER)
+            }
             image.setImageResource(when (stage) {
                 ConnectionStage.STARTING -> if (playWave) R.drawable.connect_wave else R.drawable.widget_wave_start
                 ConnectionStage.ACTIVE, ConnectionStage.WAITING, ConnectionStage.IDLE -> R.drawable.ic_check
@@ -1722,7 +1795,8 @@ class MainActivity : Activity() {
     private fun stopConnection() {
         cancelTelegramWait()
         Prefs.get(this).edit().putBoolean("wanted", false).apply()
-        stopService(Intent(this, LinkService::class.java))
+        val service = Intent(this, LinkService::class.java)
+        stopService(service)
     }
     private fun openTelegram() {
         if (openingTelegram) return

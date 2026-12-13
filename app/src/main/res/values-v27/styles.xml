@@ -1,0 +1,5 @@
+<resources>
+    <style name="AppTheme" parent="VolnaBaseTheme">
+        <item name="android:windowLightNavigationBar">@bool/light_navigation</item>
+    </style>
+</resources>

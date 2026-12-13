@@ -24,9 +24,12 @@ internal class WaveArtwork(context: Context) : View(context) {
         val edge: IntArray
     )
 
-    private data class Speck(val x: Float, val y: Float, val size: Float, val phase: Float)
+    private fun particles(seed: Int, count: Int): FloatArray {
+        val random = Random(seed)
+        return FloatArray(count * 4) { random.nextFloat() }
+    }
 
-    private val swells = listOf(
+    private val swells = arrayOf(
         Swell(0.60f, 0.15f, -0.48f, 0x704344A0, 0x3010223C, intArrayOf(0x001F5D8F, 0xD97082ED.toInt(), 0xE58BC9FF.toInt(), 0x605775CD)),
         Swell(0.67f, 0.18f, -0.57f, 0xB64574BD.toInt(), 0x8D134771.toInt(), intArrayOf(0x66468EF9, 0xE37383EF.toInt(), 0xFFB8F6FF.toInt(), 0x654D82D2)),
         Swell(0.76f, 0.17f, -0.33f, 0xBE1686B4.toInt(), 0xBB183E70.toInt(), intArrayOf(0x925ACCFC.toInt(), 0xCC789BEF.toInt(), 0xDF7BEBFA.toInt(), 0x406BDFFC)),
@@ -46,11 +49,12 @@ internal class WaveArtwork(context: Context) : View(context) {
     private val ribbon = Path()
     private val ribbonOutline = Path()
     private val density = resources.displayMetrics.density
-    private val dust = Random(741).let { random ->
-        List(122) { Speck(random.nextFloat(), random.nextFloat(), random.nextFloat(), random.nextFloat()) }
-    }
-    private val cloud = Random(167).let { random ->
-        List(78) { Speck(random.nextFloat(), random.nextFloat(), random.nextFloat(), random.nextFloat()) }
+    private val dust = particles(741, 122)
+    private val cloud = particles(167, 78)
+    private val offsets = FloatArray(3 * 49) { index ->
+        val strand = 1 + index / 49
+        val x = 0.08f + (index % 49) / 48f * 0.94f
+        (0.014f + strand * 0.011f) * (1f + 0.4f * sine(x * 0.9f + strand * 0.12f))
     }
     private val highlight = RadialGradient(
         0f, 0f, 1f,
@@ -75,6 +79,7 @@ internal class WaveArtwork(context: Context) : View(context) {
     }
 
     fun seek(value: Float) {
+        if (value == progress) return
         progress = value
         invalidate()
     }
@@ -201,14 +206,17 @@ internal class WaveArtwork(context: Context) : View(context) {
         paint.shader = null
         paint.style = Paint.Style.FILL
         paint.color = 0xFFB5D5FF.toInt()
-        for (star in dust) {
-            val twinkle = 0.62f + 0.38f * sine(star.phase + drift * 2.2f)
-            paint.alpha = ((12 + star.size * 106) * twinkle * (0.44f + light * 0.56f)).toInt()
-            val x = (star.x + 0.018f * drift * star.size) * widthPx
-            val y = star.y * heightPx * 0.77f
-            val radius = (0.23f + star.size * star.size * 1.05f) * density
+        paint.strokeWidth = density * 0.7f
+        for (i in dust.indices step 4) {
+            val size = dust[i + 2]
+            val phase = dust[i + 3]
+            val twinkle = 0.62f + 0.38f * sine(phase + drift * 2.2f)
+            paint.alpha = ((12 + size * 106) * twinkle * (0.44f + light * 0.56f)).toInt()
+            val x = (dust[i] + 0.018f * drift * size) * widthPx
+            val y = dust[i + 1] * heightPx * 0.77f
+            val radius = (0.23f + size * size * 1.05f) * density
             canvas.drawCircle(x, y, radius, paint)
-            if (star.size > 0.96f) {
+            if (size > 0.96f) {
                 val streakOpacity = (paint.alpha * 0.25f).toInt()
                 if (streakOpacity == 0) continue
                 paint.alpha = streakOpacity
@@ -259,7 +267,7 @@ internal class WaveArtwork(context: Context) : View(context) {
             contour.rewind()
             for (step in 0..48) {
                 val x = 0.08f + step / 48f * 0.94f
-                val distance = (0.014f + strand * 0.011f) * (1f + 0.4f * sine(x * 0.9f + strand * 0.12f))
+                val distance = offsets[(strand - 1) * 49 + step]
                 val y = contourSurfaces[step] + distance * amplitudeScale
                 if (step == 0) contour.moveTo(x * widthPx, y) else contour.lineTo(x * widthPx, y)
             }
@@ -291,15 +299,17 @@ internal class WaveArtwork(context: Context) : View(context) {
         paint.style = Paint.Style.FILL
         paint.shader = null
         paint.color = 0xFFC4F5FF.toInt()
-        for (spark in cloud) {
-            val fraction = spark.x + 0.022f * sine(spark.phase + drift)
-            val sparkle = 0.68f + 0.32f * sine(spark.phase + drift * 2.1f)
+        for (i in cloud.indices step 4) {
+            val size = cloud[i + 2]
+            val phase = cloud[i + 3]
+            val fraction = cloud[i] + 0.022f * sine(phase + drift)
+            val sparkle = 0.68f + 0.32f * sine(phase + drift * 2.1f)
             val concentration = 0.28f + 0.72f * ease(0.38f, 0.74f, fraction)
-            val opacity = ((34f + 172f * spark.size) * (1f - spark.y * 0.72f) * light * sparkle * concentration).toInt()
+            val opacity = ((34f + 172f * size) * (1f - cloud[i + 1] * 0.72f) * light * sparkle * concentration).toInt()
             if (opacity == 0) continue
-            val lift = (0.012f + spark.y * spark.y * 0.19f) * amplitudeScale
+            val lift = (0.012f + cloud[i + 1] * cloud[i + 1] * 0.19f) * amplitudeScale
             val y = surface(crest, fraction, rise, drift) - lift
-            val radius = (0.30f + spark.size * spark.size * 1.23f) * density
+            val radius = (0.30f + size * size * 1.23f) * density
             paint.alpha = opacity
             canvas.drawCircle(fraction * widthPx, y, radius, paint)
         }

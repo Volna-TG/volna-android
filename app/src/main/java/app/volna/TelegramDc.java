@@ -37,7 +37,7 @@ final class TelegramDc {
             if (ip.length != 16 || ip[0] != 0x20 || ip[1] != 1 || ip[6] != (byte) 0xf0) return 0;
             int dc = ip[7] & 255;
             if ((dc == 2 || dc == 4) && ip[2] == 6 && ip[3] == 0x7c && ip[4] == 4 && ip[5] == (byte) 0xe8) return dc;
-            if ((dc == 1 || dc == 3 || dc == 5) && ip[2] == 2 && ip[3] == 0x28 && ip[4] == (byte) 0xf2
+            if ((dc == 1 || dc == 3 || dc == 5) && ip[2] == 0x0b && ip[3] == 0x28 && ip[4] == (byte) 0xf2
                     && ip[5] == (byte) (dc == 5 ? 0x3f : 0x3d)) return dc;
         } catch (java.net.UnknownHostException ignored) { }
         return 0;

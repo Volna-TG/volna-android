@@ -2,7 +2,7 @@ mod buffer;
 mod crypto;
 
 use jni::objects::{JByteArray, JClass, JObject};
-use jni::sys::{jbyteArray, jintArray, jlong, jobjectArray};
+use jni::sys::{jboolean, jbyteArray, jintArray, jlong, jobjectArray, JNI_FALSE};
 use jni::JNIEnv;
 use zeroize::Zeroizing;
 use std::collections::HashMap;
@@ -26,14 +26,39 @@ fn array_size(env: &mut JNIEnv, input: &JByteArray, range: std::ops::RangeInclus
     }
 }
 
+fn bytes_mut(region: &mut [i8]) -> &mut [u8] {
+    unsafe { std::slice::from_raw_parts_mut(region.as_mut_ptr().cast(), region.len()) }
+}
+
 #[no_mangle]
 pub extern "system" fn Java_app_volna_NativeCrypto_create(mut env: JNIEnv, _: JClass, key: JByteArray, iv: JByteArray) -> jlong {
     if !array_size(&mut env, &key, 32..=32) || !array_size(&mut env, &iv, 16..=16) {
         return 0;
     }
-    let Ok(key) = env.convert_byte_array(&key).map(Zeroizing::new) else { return 0; };
-    let Ok(iv) = env.convert_byte_array(&iv).map(Zeroizing::new) else { return 0; };
-    let result = crypto::stream(&key, &iv);
+    let mut key_bytes = Zeroizing::new([0i8; 32]);
+    let mut iv_bytes = Zeroizing::new([0i8; 16]);
+    if env.get_byte_array_region(&key, 0, &mut key_bytes[..]).is_err()
+        || env.get_byte_array_region(&iv, 0, &mut iv_bytes[..]).is_err()
+    {
+        return 0;
+    }
+    let result = crypto::stream(bytes_mut(&mut key_bytes[..]), bytes_mut(&mut iv_bytes[..]));
+    register_stream(&mut env, result)
+}
+
+#[no_mangle]
+pub extern "system" fn Java_app_volna_NativeCrypto_createHandshake(
+    mut env: JNIEnv, _: JClass, packet: JByteArray, reverse: jboolean,
+) -> jlong {
+    if !array_size(&mut env, &packet, 64..=64) { return 0; }
+    let mut material = Zeroizing::new([0i8; 48]);
+    if env.get_byte_array_region(&packet, 8, &mut material[..]).is_err() { return 0; }
+    if reverse != JNI_FALSE { material.reverse(); }
+    let (key, iv) = bytes_mut(&mut material[..]).split_at(32);
+    register_stream(&mut env, crypto::stream(key, iv))
+}
+
+fn register_stream(env: &mut JNIEnv, result: Result<crypto::Stream, &'static str>) -> jlong {
     match result {
         Ok(cipher) => match streams().lock() {
             Ok(mut map) => { let id = NEXT.fetch_add(1, Ordering::Relaxed); map.insert(id, Arc::new(Mutex::new(cipher))); id }
@@ -45,17 +70,28 @@ pub extern "system" fn Java_app_volna_NativeCrypto_create(mut env: JNIEnv, _: JC
 
 #[no_mangle]
 pub extern "system" fn Java_app_volna_NativeCrypto_apply(mut env: JNIEnv, _: JClass, handle: jlong, input: JByteArray) -> jbyteArray {
-    if !array_size(&mut env, &input, 0..=MAX_CHUNK_BYTES) {
+    let Ok(length) = env.get_array_length(&input) else { return std::ptr::null_mut(); };
+    if length > MAX_CHUNK_BYTES {
+        let _ = env.throw_new("java/lang/IllegalArgumentException", "Invalid cipher input length");
         return std::ptr::null_mut();
     }
+    if length == 64 {
+        let mut block = Zeroizing::new([0i8; 64]);
+        if env.get_byte_array_region(&input, 0, &mut block[..]).is_err() { return std::ptr::null_mut(); }
+        return apply_bytes(&mut env, handle, bytes_mut(&mut block[..]));
+    }
     let Ok(mut bytes) = env.convert_byte_array(&input).map(Zeroizing::new) else { return std::ptr::null_mut(); };
+    apply_bytes(&mut env, handle, &mut bytes)
+}
+
+fn apply_bytes(env: &mut JNIEnv, handle: jlong, bytes: &mut [u8]) -> jbyteArray {
     let cipher = streams().lock().ok().and_then(|map| map.get(&handle).cloned());
     let result = match cipher {
-        Some(cipher) => match cipher.lock() { Ok(mut cipher) => crypto::apply(&mut cipher, &mut bytes), Err(_) => Err("Cipher unavailable") },
+        Some(cipher) => match cipher.lock() { Ok(mut cipher) => crypto::apply(&mut cipher, bytes), Err(_) => Err("Cipher unavailable") },
         None => Err("Cipher is closed"),
     };
     if let Err(message) = result { if !env.exception_check().unwrap_or(true) { let _ = env.throw_new("java/lang/IllegalStateException", message); } return std::ptr::null_mut(); }
-    env.byte_array_from_slice(&bytes).map(|a| a.into_raw()).unwrap_or(std::ptr::null_mut())
+    env.byte_array_from_slice(bytes).map(|a| a.into_raw()).unwrap_or(std::ptr::null_mut())
 }
 
 #[no_mangle]
@@ -68,9 +104,14 @@ pub extern "system" fn Java_app_volna_NativeCrypto_parseHandshake(env: JNIEnv, _
     if !matches!(env.get_array_length(&raw), Ok(64)) || !matches!(env.get_array_length(&secret), Ok(16)) {
         return std::ptr::null_mut();
     }
-    let Ok(raw) = env.convert_byte_array(&raw) else { return std::ptr::null_mut(); };
-    let Ok(secret) = env.convert_byte_array(&secret).map(Zeroizing::new) else { return std::ptr::null_mut(); };
-    let parsed = crypto::handshake(&raw, &secret);
+    let mut packet = Zeroizing::new([0i8; 64]);
+    let mut key = Zeroizing::new([0i8; 16]);
+    if env.get_byte_array_region(&raw, 0, &mut packet[..]).is_err()
+        || env.get_byte_array_region(&secret, 0, &mut key[..]).is_err()
+    {
+        return std::ptr::null_mut();
+    }
+    let parsed = crypto::handshake(bytes_mut(&mut packet[..]), bytes_mut(&mut key[..]));
     let Some(values) = parsed else { return std::ptr::null_mut(); };
     let Ok(array) = env.new_int_array(3) else { return std::ptr::null_mut(); };
     if env.set_int_array_region(&array, 0, &values).is_err() { return std::ptr::null_mut(); }

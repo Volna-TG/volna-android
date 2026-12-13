@@ -33,7 +33,7 @@
                 android:importantForAccessibility="no"
                 android:includeFontPadding="false"
                 android:maxLines="1"
-                android:text="Волна"
+                android:text="@string/widget_name"
                 android:textColor="@color/widget_ink"
                 android:textSize="13sp" />
 
@@ -67,7 +67,7 @@
             android:importantForAccessibility="no"
             android:includeFontPadding="false"
             android:maxLines="2"
-            android:text="Подключить"
+            android:text="@string/widget_connect"
             android:textColor="@color/widget_ink"
             android:textSize="13sp" />
 

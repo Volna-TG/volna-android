@@ -1,0 +1,10 @@
+allprojects {
+    afterEvaluate {
+        tasks.withType(Test).configureEach {
+            def output = rootProject.file("build/xray-fixtures")
+            systemProperty "volna.testConfigs", output.absolutePath
+            outputs.dir(output)
+            doFirst { output.mkdirs() }
+        }
+    }
+}

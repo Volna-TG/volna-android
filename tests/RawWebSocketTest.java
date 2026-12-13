@@ -54,7 +54,7 @@ public final class RawWebSocketTest {
     private static void verifyLengths() throws Exception {
         MemorySocket socket = new MemorySocket();
         RawWebSocket ws = new RawWebSocket(socket);
-        int[] sizes = {0, 1, 125, 126, 127, 4096, 8183, 8184, 8185, 8192, 16384, 32767, 32768, 32769, 65535, 65536, 1048577};
+        int[] sizes = {0, 1, 125, 126, 127, 2039, 2040, 2041, 2048, 4096, 8183, 8184, 8185, 8192, 16384, 32767, 32768, 32769, 65535, 65536, 1048577};
         for (int size : sizes) {
             byte[] data = payload(size, size);
             ws.send(data);
@@ -136,6 +136,9 @@ public final class RawWebSocketTest {
             socket.abort();
         }
 
+        rejectInvalidFrame((byte) 0x82, (byte) 126, (byte) 0, (byte) 1, (byte) 42);
+        rejectInvalidFrame((byte) 0x82, (byte) 127, (byte) 0, (byte) 0, (byte) 0, (byte) 0, (byte) 0, (byte) 0, (byte) 0, (byte) 0);
+        rejectInvalidFrame((byte) 0x89, (byte) 126, (byte) 0, (byte) 0);
         rejectInvalidFrame((byte) 0xc2, (byte) 0);
         rejectInvalidFrame((byte) 0x82, (byte) 0x80);
         rejectInvalidFrame((byte) 0x83, (byte) 0);

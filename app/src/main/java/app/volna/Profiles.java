@@ -9,6 +9,7 @@ import java.net.URI;
 import java.net.URISyntaxException;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.UUID;
@@ -65,7 +66,7 @@ public final class Profiles {
         try {
             prefs.edit().putString(KEY, ProfileVault.seal(saved)).apply();
         } catch (Exception migrationUnavailable) {
-            // Keep legacy profiles accessible until the key becomes available.
+
         }
         return entries;
     }
@@ -200,7 +201,6 @@ public final class Profiles {
             return;
         }
 
-        // SharedPreferences updates its in-memory state even if the disk write fails.
         if (!prefs.contains("last_error")) restore.putString("last_error", lastError);
         restore.apply();
         throw new IllegalStateException("Не удалось сохранить профили");
@@ -260,20 +260,21 @@ public final class Profiles {
         synchronized (Profiles.class) {
             List<Entry> old = load(context);
             List<Entry> entries = new ArrayList<>(), replaced = new ArrayList<>();
+            HashMap<String, Entry> existing = new HashMap<>();
             for (Entry entry : old) {
-                if (source.isEmpty() || !source.equals(entry.source)) entries.add(entry);
+                boolean sameSource = source.equals(entry.source);
+                if (sameSource) existing.putIfAbsent(entry.link, entry);
+                if (source.isEmpty() || !sameSource) entries.add(entry);
                 else replaced.add(entry);
             }
-            if (!replaced.isEmpty() && links.equals(replaced.stream().map(entry -> entry.link)
-                    .collect(java.util.stream.Collectors.toCollection(LinkedHashSet::new)))) return links.size();
+            if (!replaced.isEmpty() && links.equals(existing.keySet())) return links.size();
             List<Entry> imported = new ArrayList<>();
             for (String link : links) {
-                final String group = source;
-                if (entries.stream().anyMatch(item -> item.source.equals(group) && item.link.equals(link))) continue;
-                String id = old.stream().filter(item -> item.source.equals(group) && item.link.equals(link))
-                        .map(item -> item.id).findFirst().orElseGet(() -> UUID.randomUUID().toString());
-                imported.add(new Entry(id, link, source));
+                Entry retainedEntry = existing.get(link);
+                if (retainedEntry != null && source.isEmpty()) continue;
+                imported.add(retainedEntry != null ? retainedEntry : new Entry(UUID.randomUUID().toString(), link, source));
             }
+            if (source.isEmpty() && imported.isEmpty()) return links.size();
             entries.addAll(imported);
             if (entries.size() > MAX_PROFILES) throw new IllegalArgumentException("Лимит — 256 профилей");
             String selectedId = Prefs.get(context).getString(SELECTED_ID, "");
@@ -306,9 +307,12 @@ public final class Profiles {
         }
         LinkedHashSet<String> links = new LinkedHashSet<>();
         IllegalArgumentException firstError = null;
-        for (String line : body.split("\\r?\\n")) {
-            String link = line.trim();
-            if (link.length() > 8192) continue;
+        for (int offset = 0; offset < body.length();) {
+            int end = body.indexOf('\n', offset);
+            if (end < 0) end = body.length();
+            String link = body.substring(offset, end).trim();
+            offset = end + 1;
+            if (link.isEmpty() || link.length() > 8192 || links.contains(link)) continue;
             try {
                 ProxyProfile.parse(link);
             } catch (IllegalArgumentException unsupported) {

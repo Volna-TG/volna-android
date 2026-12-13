@@ -51,10 +51,11 @@ public final class UpdateCheckJob extends JobService {
         if (!notifications.areNotificationsEnabled() || channel == null ||
                 channel.getImportance() == NotificationManager.IMPORTANCE_NONE) return false;
         String site = Updates.site(this);
+        if (site.isEmpty()) return false;
         worker = new Thread(() -> {
             Thread current = Thread.currentThread();
             try {
-                Updates.Release release = Updates.check(this);
+                Updates.Release release = Updates.checkForNotification(this);
                 main.post(() -> complete(params, current, site, release, false));
             } catch (Exception failed) {
                 main.post(() -> complete(params, current, site, null, true));

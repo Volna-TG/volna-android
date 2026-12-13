@@ -41,7 +41,15 @@ public final class Dns {
 
     static String resolve(String host, int timeoutMs) {
         if (host == null || host.isEmpty()) return null;
-        if (host.matches("[0-9.]+")) return host;
+        boolean numeric = true;
+        for (int i = 0; i < host.length(); i++) {
+            char ch = host.charAt(i);
+            if (ch != '.' && (ch < '0' || ch > '9')) {
+                numeric = false;
+                break;
+            }
+        }
+        if (numeric) return host;
         NetworkCache network = cache;
         Entry previous = network.entries.get(host);
         long age = previous == null ? Long.MAX_VALUE : System.nanoTime() - previous.created;

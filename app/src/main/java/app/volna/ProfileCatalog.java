@@ -70,7 +70,7 @@ final class ProfileCatalog {
             } else {
                 Prefs.get(context).edit().putString(PREVIOUS, ProfileVault.seal(document.toString()))
                         .putString(CACHE, ProfileVault.seal(activeDocument.toString()))
-                        .putLong(HIGHEST, highestRevision).commit();
+                        .putLong(HIGHEST, highestRevision).apply();
             }
         } catch (Exception invalid) { }
         return current;

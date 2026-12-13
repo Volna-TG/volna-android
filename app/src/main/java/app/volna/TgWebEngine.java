@@ -163,12 +163,13 @@ public final class TgWebEngine {
         }
     }
 
-    void handleClient(Socket client, byte[] password) throws Exception {
+    void handleClient(LocalProxy proxy, Socket client, byte[] password) throws Exception {
         client.setSoTimeout(5000);
-        SocksRequest request = SocksRequest.authenticate(client, password);
+        SocksRequest request = SocksRequest.authenticate(proxy, client, password);
         if (request == null) return;
-        int dc = TelegramDc.identify(request.host);
+        int dc = TelegramDc.identify(request.host());
         if (dc == 0 || (request.port != 443 && request.port != 80 && request.port != 5222)) {
+            proxy.record(client, LocalProxy.Step.UNSUPPORTED);
             request.reply(2);
             return;
         }
@@ -176,62 +177,68 @@ public final class TgWebEngine {
         long generation = routeGeneration;
         android.net.Network vpn = options.vpnNetwork.get();
         if (vpn != null) {
-            bridgeDirect(client, request, vpn, generation);
+            bridgeDirect(proxy, client, request, vpn, generation);
             return;
         }
         client.setSoTimeout(0);
         RawWebSocket ws;
         try { ws = openUpstream(Math.abs(dc), 16_000, generation); }
         catch (Exception failure) {
+            proxy.record(client, LocalProxy.Step.FAILED);
             request.reply(4);
             return;
         }
+        byte[] incoming = new byte[HANDSHAKE_LEN];
+        byte[] relay = null;
         try {
             request.reply(0);
+            proxy.record(client, LocalProxy.Step.HANDSHAKE);
             client.setSoTimeout(7000);
-            byte[] incoming = readExactly(client.getInputStream(), HANDSHAKE_LEN);
+            new java.io.DataInputStream(client.getInputStream()).readFully(incoming);
             try (NativeCrypto.Stream clientDecrypt = NativeCrypto.handshakeStream(incoming, false)) {
                 byte[] clear = clientDecrypt.update(incoming);
-                int tag = java.nio.ByteBuffer.wrap(clear, 56, 4)
-                        .order(java.nio.ByteOrder.LITTLE_ENDIAN).getInt();
+                int tag = (clear[56] & 255) | ((clear[57] & 255) << 8)
+                        | ((clear[58] & 255) << 16) | (clear[59] << 24);
                 Arrays.fill(clear, (byte) 0);
                 if (tag != 0xefefefef && tag != 0xeeeeeeee && tag != 0xdddddddd) return;
                 client.setSoTimeout(0);
-                byte[] relay = generateRelayInit(tag, dc);
+                relay = generateRelayInit(tag, dc);
                 try (NativeCrypto.Stream clientEncrypt = NativeCrypto.handshakeStream(incoming, true);
                      NativeCrypto.Stream telegramEncrypt = NativeCrypto.handshakeStream(relay, false);
                      NativeCrypto.Stream telegramDecrypt = NativeCrypto.handshakeStream(relay, true)) {
                     NativeCrypto.encryptHandshakeTail(telegramEncrypt, relay);
                     ws.send(relay);
+                    proxy.record(client, LocalProxy.Step.FORWARDED);
                     Arrays.fill(incoming, (byte) 0);
                     Arrays.fill(relay, (byte) 0);
                     CryptoContext crypto = new CryptoContext(clientDecrypt, clientEncrypt, telegramEncrypt, telegramDecrypt);
-                    bridge(client, ws, crypto, new TgWebMsgSplitter(tag), generation);
+                    bridge(proxy, client, ws, crypto, new TgWebMsgSplitter(tag), generation);
                 }
             }
         } finally {
+            Arrays.fill(incoming, (byte) 0);
+            if (relay != null) Arrays.fill(relay, (byte) 0);
             ws.abort();
             dialer.release(ws);
         }
     }
 
-    private void bridgeDirect(Socket client, SocksRequest request, android.net.Network vpn, long generation) throws Exception {
+    private void bridgeDirect(LocalProxy proxy, Socket client, SocksRequest request, android.net.Network vpn, long generation) throws Exception {
         Socket remote = new Socket();
         remoteSockets.add(remote);
         try {
             vpn.bindSocket(remote);
-            remote.connect(new InetSocketAddress(request.host, request.port), 4000);
+            remote.connect(new InetSocketAddress(request.host(), request.port), 4000);
             remote.setTcpNoDelay(true);
             remote.setKeepAlive(true);
             request.reply(0);
+            proxy.record(client, LocalProxy.Step.FORWARDED);
             client.setSoTimeout(0);
-            Thread upload = new Thread(() -> {
+            proxy.upload(() -> {
                 try { pipe(client.getInputStream(), remote.getOutputStream(), false, generation); }
                 catch (IOException ignored) { }
                 finally { closeQuiet(remote); }
-            }, "tg-direct-up");
-            upload.setDaemon(true);
-            upload.start();
+            });
             pipe(remote.getInputStream(), client.getOutputStream(), true, generation);
         } finally {
             remoteSockets.remove(remote);
@@ -262,6 +269,7 @@ public final class TgWebEngine {
                      NativeCrypto.Stream down = NativeCrypto.handshakeStream(init, true)) {
                     NativeCrypto.encryptHandshakeTail(up, init);
                     ws.send(init);
+                    Arrays.fill(init, (byte) 0);
                     ws.send(up.update(probe.request()));
                     TelegramProbe.Reply response = probe.reply();
                     byte[] packet = new byte[response.remaining(Integer.MAX_VALUE)];
@@ -273,13 +281,13 @@ public final class TgWebEngine {
                         response.append(decoded, decoded.length);
                     }
                     return response.valid();
-                }
+                } finally { Arrays.fill(init, (byte) 0); }
             } finally { dialer.close(); }
         } catch (Exception | LinkageError unavailable) { return false; }
     }
 
-    private void bridge(Socket client, RawWebSocket ws, CryptoContext crypto,
-                        TgWebMsgSplitter splitter, long generation) throws InterruptedException {
+    private void bridge(LocalProxy proxy, Socket client, RawWebSocket ws, CryptoContext crypto,
+                        TgWebMsgSplitter splitter, long generation) {
         AtomicBoolean done = new AtomicBoolean(false);
         AtomicBoolean clientEnded = new AtomicBoolean(false);
         AtomicReference<String> wsFailure = new AtomicReference<>(null);
@@ -292,7 +300,7 @@ public final class TgWebEngine {
             return;
         }
 
-        Thread up = new Thread(() -> {
+        java.util.concurrent.FutureTask<Void> upload = new java.util.concurrent.FutureTask<>(() -> {
             byte[] buf = new byte[READ_BUFFER];
             byte[] plain = null;
             TgWebMsgSplitter.Sink send = ws::writeFragment;
@@ -334,7 +342,8 @@ public final class TgWebEngine {
                 done.set(true);
                 ws.abort();
             }
-        }, "tg-route-up");
+        }, null);
+        proxy.upload(upload);
 
         Runnable download = () -> {
             try {
@@ -361,14 +370,21 @@ public final class TgWebEngine {
             }
         };
 
-        up.setDaemon(true);
-        up.start();
         try {
             download.run();
         } finally {
             closeQuiet(client);
             ws.abort();
-            up.join();
+            boolean interrupted = false;
+            while (true) {
+                try { upload.get(); break; }
+                catch (InterruptedException stopped) { interrupted = true; }
+                catch (java.util.concurrent.ExecutionException failure) {
+                    if (interrupted) Thread.currentThread().interrupt();
+                    throw new IllegalStateException(failure.getCause());
+                }
+            }
+            if (interrupted) Thread.currentThread().interrupt();
         }
 
         String failure = wsFailure.get();
@@ -390,53 +406,32 @@ public final class TgWebEngine {
         }
     }
 
+    static boolean validRelayPrefix(byte[] packet) {
+        if (packet.length < 8 || (packet[0] & 255) == 0xef
+                || (packet[4] | packet[5] | packet[6] | packet[7]) == 0) return false;
+        int prefix = (packet[0] << 24) | ((packet[1] & 255) << 16)
+                | ((packet[2] & 255) << 8) | (packet[3] & 255);
+        switch (prefix) {
+            case ('H' << 24) | ('E' << 16) | ('A' << 8) | 'D':
+            case ('P' << 24) | ('O' << 16) | ('S' << 8) | 'T':
+            case ('G' << 24) | ('E' << 16) | ('T' << 8) | ' ':
+            case ('O' << 24) | ('P' << 16) | ('T' << 8) | 'I':
+            case 0xeeeeeeee:
+            case 0xdddddddd:
+            case 0x16030102:
+                return false;
+            default:
+                return true;
+        }
+    }
+
     private static byte[] generateRelayInit(int tag, int dcIndex) {
         byte[] raw = new byte[HANDSHAKE_LEN];
-        while (true) {
-            RNG.nextBytes(raw);
-            if ((raw[0] & 0xFF) == 0xEF) continue;
-            if (startsWith(raw, "HEAD") || startsWith(raw, "POST") || startsWith(raw, "GET ") || startsWith(raw, "OPTI")) continue;
-            if (startsWith(raw, new byte[]{(byte) 0xEE, (byte) 0xEE, (byte) 0xEE, (byte) 0xEE})
-                    || startsWith(raw, new byte[]{(byte) 0xDD, (byte) 0xDD, (byte) 0xDD, (byte) 0xDD})
-                    || startsWith(raw, new byte[]{0x16, 0x03, 0x01, 0x02})) continue;
-            if (allZero(raw, 4, 8)) continue;
-            break;
-        }
-
-        java.nio.ByteBuffer.wrap(raw, 56, 8).order(java.nio.ByteOrder.LITTLE_ENDIAN)
-                .putInt(tag).putShort((short) dcIndex);
+        do { RNG.nextBytes(raw); } while (!validRelayPrefix(raw));
+        for (int i = 0; i < 4; i++) raw[56 + i] = (byte) (tag >>> (8 * i));
+        raw[60] = (byte) dcIndex;
+        raw[61] = (byte) (dcIndex >>> 8);
         return raw;
-    }
-
-    private static boolean startsWith(byte[] b, String ascii) {
-        byte[] p;
-        try { p = ascii.getBytes("US-ASCII"); }
-        catch (Exception e) { return false; }
-        if (b.length < p.length) return false;
-        for (int i = 0; i < p.length; i++) if (b[i] != p[i]) return false;
-        return true;
-    }
-
-    private static boolean startsWith(byte[] b, byte[] prefix) {
-        if (b == null || prefix == null || b.length < prefix.length) return false;
-        for (int i = 0; i < prefix.length; i++) if (b[i] != prefix[i]) return false;
-        return true;
-    }
-
-    private static boolean allZero(byte[] b, int from, int to) {
-        for (int i = from; i < to; i++) if (b[i] != 0) return false;
-        return true;
-    }
-
-    private static byte[] readExactly(InputStream in, int length) throws IOException {
-        byte[] out = new byte[length];
-        int pos = 0;
-        while (pos < length) {
-            int n = in.read(out, pos, length - pos);
-            if (n < 0) throw new IOException("EOF");
-            pos += n;
-        }
-        return out;
     }
 
     private static void closeQuiet(Socket s) {

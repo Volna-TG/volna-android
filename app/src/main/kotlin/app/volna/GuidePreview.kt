@@ -110,7 +110,7 @@ internal class GuidePreview(
     }
 
     fun replay() {
-        stop()
+        player?.cancel()
         pending = true
         playIfReady()
     }
@@ -118,19 +118,30 @@ internal class GuidePreview(
     private fun playIfReady() {
         if (!pending || bounds.isEmpty || !isAttachedToWindow || !hasWindowFocus() || !isShown || windowVisibility != VISIBLE) return
         pending = false
-        if (!motion()) return
+        if (!motion()) {
+            stop()
+            return
+        }
+        player?.let {
+            it.start()
+            return
+        }
         val typing = if (input == null) 0f else 1250f
-        player = ValueAnimator.ofFloat(0f, 1f).apply {
+        val playback = ValueAnimator.ofFloat(0f, 1f).apply {
             duration = (typing + 2550f).toLong()
             interpolator = LinearInterpolator()
             addUpdateListener {
                 val elapsed = it.animatedFraction * it.duration
                 input?.reveal((elapsed - 150f) / 1100f)
-                time = ((elapsed - typing) / 2550f).coerceIn(0f, 1f)
-                if (time > 0f) invalidate()
+                val next = ((elapsed - typing) / 2550f).coerceIn(0f, 1f)
+                if (next != time) {
+                    time = next
+                    invalidate()
+                }
             }
-            start()
         }
+        player = playback
+        playback.start()
     }
 
     private fun stop() {

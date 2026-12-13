@@ -48,6 +48,7 @@ public final class CrashReport extends Application {
  }
 
  private void collectNative() {
+  if (Build.VERSION.SDK_INT < 30) return;
   try {
    ActivityManager manager = getSystemService(ActivityManager.class);
    long seen = Prefs.get(this).getLong(NATIVE_SEEN, 0);

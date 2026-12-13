@@ -1,0 +1,14 @@
+<resources>
+    <item type="id" name="proxy_toggle" />
+    <item type="id" name="open_telegram" />
+    <item type="id" name="tab_connection" />
+    <item type="id" name="tab_settings" />
+    <string name="widget_name">Волна</string>
+    <string name="widget_connect">Подключить</string>
+    <string name="widget_open_telegram">Открыть Telegram</string>
+    <string name="widget_telegram">Telegram</string>
+    <string name="guide_progress">Шаг %1$d из %2$d</string>
+    <string name="download_apk">Загрузка APK</string>
+    <string name="download_github">Загрузка APK с GitHub</string>
+    <string name="download_percent">%1$d%%</string>
+</resources>

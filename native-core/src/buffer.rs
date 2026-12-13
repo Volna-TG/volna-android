@@ -46,7 +46,7 @@ fn transcode<const CAPACITY: usize>(
     let mut scratch = [0i8; CAPACITY];
     let region = &mut scratch[..length as usize];
     let result = transcode_region(env, decrypt, encrypt, data, region, plain);
-    region.zeroize();
+    clear(region);
     result
 }
 
@@ -61,7 +61,7 @@ fn transcode_region(
     if env.get_byte_array_region(&data, 0, region).is_err() {
         return JNI_FALSE;
     }
-    let bytes = unsafe { std::slice::from_raw_parts_mut(region.as_mut_ptr().cast(), region.len()) };
+    let bytes = super::bytes_mut(region);
     let result = super::apply_pair(decrypt, encrypt, bytes, |decoded| {
         if !plain.is_null() {
             let java_bytes = unsafe { std::slice::from_raw_parts(decoded.as_ptr().cast(), decoded.len()) };
@@ -80,4 +80,27 @@ fn transcode_region(
         return JNI_FALSE;
     }
     JNI_TRUE
+}
+
+fn clear(region: &mut [i8]) {
+    let (prefix, words, tail) = unsafe { region.align_to_mut::<u64>() };
+    prefix.zeroize();
+    words.zeroize();
+    tail.zeroize();
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn clear_preserves_adjacent_bytes_for_every_alignment() {
+        for start in 0..8 {
+            for length in (0..=128).chain([255, 1025, 4095, 8193, 16384]) {
+                let mut data = vec![37; start + length + 8];
+                super::clear(&mut data[start..start + length]);
+                assert!(data[..start].iter().all(|v| *v == 37));
+                assert!(data[start..start + length].iter().all(|v| *v == 0));
+                assert!(data[start + length..].iter().all(|v| *v == 37));
+            }
+        }
+    }
 }

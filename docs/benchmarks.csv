@@ -1,0 +1,7 @@
+revision,websocket_alloc_B,numeric_address_alloc_B,create_apply64_close_ns,transcode_send64_ns,transcode_send1100_ns,transcode_send4500_ns,transcode_send16384_ns
+original,8480.3,1051.8,501,306,1386,4867,16298
+checked,2336.3,0.0,395,269,1376,4870,15857
+checked,2336.3,0.0,453,400,1422,5438,16057
+original,8480.3,1048.4,535,274,1674,5182,15760
+original,8480.3,1042.2,546,272,1329,4880,15203
+checked,2336.3,0.0,403,291,1520,4784,15844

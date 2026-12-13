@@ -115,31 +115,42 @@ public final class VlessProfile {
   JSONObject outbound=new JSONObject().put("protocol","vless").put("settings",new JSONObject().put("vnext",new JSONArray().put(remote))).put("streamSettings",stream);
   return outbound;
  }
- static JSONObject config(String entrance,String localId,JSONObject outbound, String controlPath, String healthPath, boolean direct) throws JSONException {
+ static JSONObject config(String entrance, String localId, String directId, JSONObject outbound,
+                          String healthPath, String location) throws JSONException {
   JSONObject tunnel = new JSONObject().put("decryption", "none")
-          .put("clients", new JSONArray().put(new JSONObject().put("id", localId)));
-  JSONObject inbound = new JSONObject().put("listen", entrance).put("protocol", "vless").put("settings", tunnel);
-  inbound.put("tag", "telegram");
-  String initial = direct ? "vpn" : "profile";
-  JSONObject balancer = new JSONObject().put("tag", "active")
-          .put("selector", new JSONArray().put(initial));
+          .put("clients", new JSONArray()
+                  .put(new JSONObject().put("id", localId).put("email", "profile@volna.invalid"))
+                  .put(new JSONObject().put("id", directId).put("email", "vpn@volna.invalid")));
+  JSONObject inbound = new JSONObject().put("listen", entrance).put("protocol", "vless")
+          .put("settings", tunnel).put("tag", "telegram");
   JSONObject rule = new JSONObject().put("type", "field")
-          .put("inboundTag", new JSONArray().put("telegram")).put("balancerTag", "active");
+          .put("inboundTag", new JSONArray().put("telegram"))
+          .put("user", new JSONArray().put("vpn@volna.invalid")).put("outboundTag", "vpn");
   JSONArray listeners = new JSONArray().put(inbound);
-  String location = Endpoints.dataCenter(2);
   if (location != null) listeners.put(internalListener(healthPath, "health-local", location, 443));
-  JSONObject healthRule = new JSONObject().put("type", "field")
-          .put("inboundTag", new JSONArray().put("health-local")).put("outboundTag", "profile");
   return new JSONObject()
           .put("log", new JSONObject().put("loglevel", "none"))
           .put("inbounds", listeners)
           .put("outbounds", new JSONArray().put(outbound.put("tag", "profile"))
                   .put(new JSONObject().put("tag", "vpn").put("protocol", "freedom")))
-          .put("api", new JSONObject().put("tag", "control").put("listen", controlPath)
-                  .put("services", new JSONArray().put("RoutingService")))
-          .put("routing", new JSONObject().put("balancers", new JSONArray().put(balancer))
-                  .put("rules", new JSONArray().put(healthRule).put(rule)));
+          .put("routing", new JSONObject().put("rules", new JSONArray().put(rule)));
  }
+
+ static void addRecovery(JSONObject config, JSONObject outbound, String path, String location) throws JSONException {
+  config.getJSONArray("inbounds").put(internalListener(path, "recovery-local", location, 443));
+  config.getJSONArray("outbounds").put(outbound.put("tag", "recovery"));
+  config.getJSONObject("routing").getJSONArray("rules").put(new JSONObject().put("type", "field")
+          .put("inboundTag", new JSONArray().put("recovery-local")).put("outboundTag", "recovery"));
+ }
+
+ static JSONObject probeConfig(JSONObject outbound, String healthPath, String location) throws JSONException {
+  if (location == null) throw new IllegalArgumentException("Адрес проверки недоступен");
+  return new JSONObject()
+          .put("log", new JSONObject().put("loglevel", "none"))
+          .put("inbounds", new JSONArray().put(internalListener(healthPath, "health-local", location, 443)))
+          .put("outbounds", new JSONArray().put(outbound.put("tag", "profile")));
+ }
+
  private static JSONObject internalListener(String path, String tag, String host, int port) throws JSONException {
   return new JSONObject().put("listen", path).put("tag", tag).put("protocol", "dokodemo-door")
           .put("settings", new JSONObject().put("network", "tcp").put("address", host).put("port", port));

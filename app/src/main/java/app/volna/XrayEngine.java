@@ -16,24 +16,26 @@ final class XrayEngine {
  private volatile Process process;
  private volatile boolean ready;
  private File gateway;
- private final java.util.UUID gatewayId = java.util.UUID.randomUUID();
- private File binary, control, health;
+ private java.util.UUID gatewayId, directId;
+ private File health, recovery;
+ private String recoveryLink;
  private long lastReceived, pendingSince;
- private boolean direct;
-
 
  boolean isRunning() {
   Process current = process;
   return ready && current != null && current.isAlive();
  }
 
- void forward(Socket client, byte[] password, Runnable onTraffic) throws IOException {
+ void forward(LocalProxy proxy, Socket client, byte[] password, BooleanSupplier useVpn, Runnable onTraffic) throws IOException {
   client.setSoTimeout(5000);
-  SocksRequest request = SocksRequest.authenticate(client, password);
+  SocksRequest request = SocksRequest.authenticate(proxy, client, password);
   if (request == null) return;
   try (LocalSocket tunnel = openInternal(gateway, 0)) {
-   request.writeVlessHeader(tunnel.getOutputStream(), gatewayId);
+   if (!proxy.attachUpstream(client, tunnel)) return;
+   boolean direct = useVpn.getAsBoolean();
+   request.writeVlessHeader(tunnel.getOutputStream(), direct ? directId : gatewayId);
    request.reply(0);
+   proxy.record(client, LocalProxy.Step.FORWARDED);
    client.setSoTimeout(0);
    InputStream incoming = new FilterInputStream(tunnel.getInputStream()) {
     private boolean headerRead;
@@ -43,7 +45,7 @@ final class XrayEngine {
      DataInputStream header = new DataInputStream(in);
      if (header.readUnsignedByte() != 0) throw new IOException("Неверная версия локального туннеля");
      int length = header.readUnsignedByte();
-     header.readFully(new byte[length]);
+     if (length != 0) header.readFully(new byte[length]);
      headerRead = true;
     }
 
@@ -52,30 +54,62 @@ final class XrayEngine {
      return super.read(buffer, offset, length);
     }
    };
-   LocalProxy.forward(client, incoming, tunnel.getOutputStream(), tunnel::shutdownOutput, tunnel,
-           () -> { if (sent()) onTraffic.run(); }, () -> { if (received()) onTraffic.run(); });
+   proxy.forward(client, incoming, tunnel.getOutputStream(), tunnel::shutdownOutput, tunnel,
+           () -> { if (useVpn.getAsBoolean() == direct && sent()) onTraffic.run(); },
+           () -> { if (useVpn.getAsBoolean() == direct && received()) onTraffic.run(); });
   }
  }
 
  private static final java.util.concurrent.atomic.AtomicInteger NEXT_INSTANCE = new java.util.concurrent.atomic.AtomicInteger();
 
- void start(Context context, JSONObject outbound, boolean useVpn,
-            BooleanSupplier cancelled, Runnable onExit) throws Exception {
-  binary=new File(context.getApplicationInfo().nativeLibraryDir,"libxray_exec.so");
+ void start(Context context, JSONObject outbound, Profiles.Entry primary, BooleanSupplier cancelled, Runnable onExit) throws Exception {
+  if (primary != null && primary.link.regionMatches(true, 0, "vless://", 0, 8) && Endpoints.dataCenter(2) != null) {
+   try {
+    launch(context, outbound, cancelled, onExit, false, primary.link);
+    return;
+   } catch (Exception failure) {
+    if (failure instanceof InterruptedException || cancelled.getAsBoolean()) throw failure;
+    recovery = null;
+    recoveryLink = null;
+   }
+  }
+  launch(context, outbound, cancelled, onExit, false, null);
+ }
+
+ boolean checkProfile(Context context, JSONObject outbound, BooleanSupplier cancelled) throws Exception {
+  if (Endpoints.dataCenter(2) == null || cancelled.getAsBoolean()) return false;
+  try (LocalSocket socket = launch(context, outbound, cancelled, null, true, null)) {
+   return !cancelled.getAsBoolean() && probeTelegram(socket);
+  } finally { stop(); }
+ }
+
+ private LocalSocket launch(Context context, JSONObject outbound, BooleanSupplier cancelled, Runnable onExit, boolean probeOnly, String primaryLink) throws Exception {
+  File binary=new File(context.getApplicationInfo().nativeLibraryDir,"libxray_exec.so");
   if(!binary.isFile())throw new IOException("В APK отсутствует libxray_exec.so ("+android.os.Build.SUPPORTED_ABIS[0]+")");
   if(!binary.canExecute())throw new IOException("Android не разрешает запуск встроенного Xray");
   String scope = "x" + android.os.Process.myPid() + "-" + NEXT_INSTANCE.incrementAndGet();
-  gateway = new File(context.getNoBackupFilesDir(), scope + "-s.sock");
-  control = new File(context.getNoBackupFilesDir(), scope + "-r.sock");
+  if (!probeOnly) {
+   gateway = new File(context.getNoBackupFilesDir(), scope + "-s.sock");
+   gatewayId = java.util.UUID.randomUUID();
+   directId = java.util.UUID.randomUUID();
+  }
   health = new File(context.getNoBackupFilesDir(), scope + "-h.sock");
-  direct = useVpn;
   ProcessBuilder builder=new ProcessBuilder(binary.getAbsolutePath(),"run","-format","json","-config","stdin:");
   builder.directory(context.getNoBackupFilesDir());
   builder.redirectErrorStream(true);
   builder.redirectOutput(ProcessBuilder.Redirect.to(new File("/dev/null")));
   try {
    if (cancelled.getAsBoolean()) throw new InterruptedIOException();
-   byte[] settings = VlessProfile.config(gateway.getAbsolutePath(),gatewayId.toString(),outbound,control.getAbsolutePath(),health.getAbsolutePath(),useVpn).toString().getBytes(StandardCharsets.UTF_8);
+   String location = Endpoints.dataCenter(2);
+   JSONObject config = probeOnly ? VlessProfile.probeConfig(outbound, health.getAbsolutePath(), location)
+           : VlessProfile.config(gateway.getAbsolutePath(), gatewayId.toString(), directId.toString(),
+                   outbound, health.getAbsolutePath(), location);
+   if (primaryLink != null) {
+    recovery = new File(context.getNoBackupFilesDir(), scope + "-r.sock");
+    VlessProfile.addRecovery(config, ProxyProfile.parse(primaryLink).outbound, recovery.getAbsolutePath(), location);
+    recoveryLink = primaryLink;
+   }
+   byte[] settings = config.toString().getBytes(StandardCharsets.UTF_8);
    Process child;
    try {
     child = builder.start();
@@ -87,10 +121,14 @@ final class XrayEngine {
     Arrays.fill(settings, (byte) 0);
    }
    long deadline = SystemClock.elapsedRealtime() + 6000;
-   int startupDelay = 8;
+   int startupDelay = 6;
    while (!cancelled.getAsBoolean()) {
     if (!child.isAlive()) throw new IOException("Xray завершился при запуске (код " + child.exitValue() + "). Проверьте совместимость ключа и ядра");
-    if (listenersReady() && child.isAlive() && !cancelled.getAsBoolean()) {
+    if (probeOnly && health.exists()) {
+     try { return openInternal(health, 3700); }
+     catch (IOException notReady) { }
+    }
+    if (!probeOnly && listenerReady(gateway) && child.isAlive() && !cancelled.getAsBoolean()) {
      Thread watcher = new Thread(() -> {
       try {
        child.waitFor();
@@ -102,11 +140,11 @@ final class XrayEngine {
      watcher.setDaemon(true);
      watcher.start();
      ready = true;
-     return;
+     return null;
     }
     if (SystemClock.elapsedRealtime() >= deadline) break;
     Thread.sleep(startupDelay);
-    startupDelay = Math.min(100, startupDelay * 2);
+    startupDelay = Math.min(100, startupDelay + (startupDelay >> 1));
    }
    throw new IOException("Локальный SOCKS5 не запустился");
   } catch (Exception failure) {
@@ -115,26 +153,13 @@ final class XrayEngine {
   }
  }
 
- private boolean listenersReady() {
-  if (!control.exists() || !gateway.exists()) return false;
-  try (LocalSocket routing = openInternal(control, 200); LocalSocket tunnel = openInternal(gateway, 200)) {
+ private static boolean listenerReady(File endpoint) {
+  if (!endpoint.exists()) return false;
+  try (LocalSocket ignored = openInternal(endpoint, 200)) {
    return true;
   } catch (IOException unavailable) { return false; }
  }
- void setDirect(boolean enable) throws Exception {
-  if (direct == enable) return;
-  Process command = new ProcessBuilder(binary.getAbsolutePath(), "api", "bo",
-          "--server=unix://" + control.getAbsolutePath(), "--timeout=2", "-b", "active",
-          enable ? "vpn" : "profile")
-          .redirectErrorStream(true).redirectOutput(new File("/dev/null")).start();
-  try {
-   if (!command.waitFor(3, TimeUnit.SECONDS) || command.exitValue() != 0)
-    throw new IOException("Не удалось переключить маршрут");
-   direct = enable;
-  } finally {
-   if (command.isAlive()) command.destroyForcibly();
-  }
- }
+
  private synchronized boolean sent() {
   if (pendingSince != 0) return false;
   pendingSince = SystemClock.elapsedRealtime();
@@ -170,7 +195,25 @@ final class XrayEngine {
  }
 
  boolean probeTelegram() {
-  try (LocalSocket socket = openInternal(health, 3700)) {
+  return probeEndpoint(health);
+ }
+
+ boolean canProbePrimary(String link) {
+  return isRunning() && recoveryLink != null && recoveryLink.equals(link);
+ }
+
+ boolean probePrimary() {
+  return probeEndpoint(recovery);
+ }
+
+ private boolean probeEndpoint(File endpoint) {
+  if (endpoint == null) return false;
+  try (LocalSocket socket = openInternal(endpoint, 3700)) {
+   return probeTelegram(socket);
+  } catch (IOException unavailable) { return false; }
+ }
+
+ private boolean probeTelegram(LocalSocket socket) throws IOException {
    TelegramProbe probe = new TelegramProbe();
    socket.getOutputStream().write(0xef);
    socket.getOutputStream().write(probe.request());
@@ -180,7 +223,6 @@ final class XrayEngine {
    byte[] response = new byte[40];
    in.readFully(response);
    return probe.accepts(response);
-  } catch (IOException unavailable) { return false; }
  }
 
  private static LocalSocket openInternal(File endpoint, int timeout) throws IOException {
@@ -210,7 +252,7 @@ final class XrayEngine {
    child.destroyForcibly();
    Thread.currentThread().interrupt();
   } finally {
-   for (File socket : new File[]{gateway, control, health}) {
+   for (File socket : new File[]{gateway, health, recovery}) {
     if (socket != null) socket.delete();
    }
   }

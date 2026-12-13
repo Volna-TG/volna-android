@@ -3,7 +3,6 @@ package app.volna;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
 import java.security.SecureRandom;
-import java.util.Arrays;
 
 final class TelegramProbe {
     private static final SecureRandom RANDOM = new SecureRandom();
@@ -35,14 +34,20 @@ final class TelegramProbe {
 
         boolean valid() {
             int size = prefix[0] & 255;
-            return complete() && size >= 10 && size < 127 && accepts(Arrays.copyOfRange(prefix, 1, prefix.length));
+            return complete() && size >= 10 && size < 127 && accepts(prefix, 1);
         }
     }
 
     boolean accepts(byte[] message) {
-        if (message.length < 40) return false;
+        return accepts(message, 0);
+    }
+
+    private boolean accepts(byte[] message, int offset) {
+        if (message.length - offset < 40) return false;
         ByteBuffer data = ByteBuffer.wrap(message).order(ByteOrder.LITTLE_ENDIAN);
-        return data.getLong(0) == 0L && data.getInt(20) == 0x05162463
-                && Arrays.equals(nonce, Arrays.copyOfRange(message, 24, 40));
+        if (data.getLong(offset) != 0L || data.getInt(offset + 20) != 0x05162463) return false;
+        int difference = 0;
+        for (int i = 0; i < nonce.length; i++) difference |= nonce[i] ^ message[offset + 24 + i];
+        return difference == 0;
     }
 }
