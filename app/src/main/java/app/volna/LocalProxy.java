@@ -37,7 +37,7 @@ final class LocalProxy implements AutoCloseable {
 
     void upload(Runnable task) { uploads.execute(task); }
 
-    private final Map<Socket, Closeable> clients = new HashMap<>();
+    private Map<Socket, Closeable> clients = new HashMap<>();
     private volatile Route route;
     private boolean closed;
     private volatile boolean failed;
@@ -64,15 +64,20 @@ final class LocalProxy implements AutoCloseable {
 
     int port() { return server.getLocalPort(); }
 
-    synchronized void setRoute(Route next) {
-        route = next;
-        latest = null;
-        step = Step.WAITING;
-        for (Map.Entry<Socket, Closeable> entry : clients.entrySet()) {
+    void setRoute(Route next) {
+        Map<Socket, Closeable> previous;
+        synchronized (this) {
+            route = closed ? null : next;
+            latest = null;
+            step = Step.WAITING;
+            if (clients.isEmpty()) return;
+            previous = clients;
+            clients = new HashMap<>();
+        }
+        for (Map.Entry<Socket, Closeable> entry : previous.entrySet()) {
             close(entry.getKey());
             if (entry.getValue() != null) close(entry.getValue());
         }
-        clients.clear();
     }
 
     synchronized boolean attachUpstream(Socket client, Closeable tunnel) {
@@ -114,19 +119,42 @@ final class LocalProxy implements AutoCloseable {
 
     interface Shutdown { void run() throws IOException; }
 
+    static void awaitUpload(Future<?> upload) {
+        boolean interrupted = false;
+        try {
+            for (;;) {
+                try {
+                    upload.get();
+                    return;
+                } catch (InterruptedException stopped) {
+                    interrupted = true;
+                } catch (ExecutionException failed) {
+                    throw new IllegalStateException(failed.getCause());
+                }
+            }
+        } finally {
+            if (interrupted) Thread.currentThread().interrupt();
+        }
+    }
+
     void forward(Socket client, java.io.InputStream upstreamInput, java.io.OutputStream upstreamOutput,
                  Shutdown shutdownUpstream, java.io.Closeable upstream,
-                 Runnable onSent, Runnable onReceived) throws IOException {
-        upload(() -> {
+                 Runnable onSending, Runnable onReceived) throws IOException {
+        FutureTask<Void> sender = new FutureTask<>(() -> {
             try {
-                copy(client.getInputStream(), upstreamOutput, onSent);
+                copy(client.getInputStream(), upstreamOutput, onSending, null);
                 shutdownUpstream.run();
-            } catch (IOException failure) {
-                try { upstream.close(); } catch (IOException ignored) { }
+            } catch (IOException | RuntimeException failure) {
+                close(upstream);
             }
-        });
-        try { copy(upstreamInput, client.getOutputStream(), onReceived); }
-        finally { close(client); }
+        }, null);
+        upload(sender);
+        try { copy(upstreamInput, client.getOutputStream(), null, onReceived); }
+        finally {
+            close(client);
+            close(upstream);
+            awaitUpload(sender);
+        }
     }
 
     static final int INITIAL_BUFFER = 2048;
@@ -137,11 +165,12 @@ final class LocalProxy implements AutoCloseable {
     }
 
     private static void copy(java.io.InputStream input, java.io.OutputStream output,
-                             Runnable onTraffic) throws IOException {
+                             Runnable before, Runnable after) throws IOException {
         byte[] buffer = new byte[INITIAL_BUFFER];
         for (int length; (length = input.read(buffer)) != -1;) {
+            if (before != null) before.run();
             output.write(buffer, 0, length);
-            onTraffic.run();
+            if (after != null) after.run();
             buffer = growBuffer(buffer, length);
         }
     }
@@ -150,8 +179,12 @@ final class LocalProxy implements AutoCloseable {
         try { socket.close(); } catch (IOException ignored) { }
     }
 
-    @Override public synchronized void close() {
-        closed = true;
+    @Override public void close() {
+        synchronized (this) {
+            if (closed) return;
+            closed = true;
+            route = null;
+        }
         try { server.close(); } catch (IOException ignored) { }
         setRoute(null);
         workers.shutdownNow();

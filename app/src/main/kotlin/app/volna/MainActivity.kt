@@ -25,9 +25,11 @@ class MainActivity : Activity() {
     private val easing = PathInterpolator(0.2f, 0f, 0f, 1f)
     private lateinit var screen: FrameLayout
     private var screenAnimation: ValueAnimator? = null
-    private lateinit var pageScroll: ScrollView
-    private lateinit var root: LinearLayout
-    private lateinit var content: LinearLayout
+    private lateinit var pageScroll: RoutePage
+    private lateinit var deck: PageDeck
+    private lateinit var header: FrameLayout
+    private lateinit var headerAction: FrameLayout
+    private val pageOffsets = IntArray(2)
     private val weights = android.util.SparseArray<Typeface>()
     private var lesson: Lesson? = null
     private var lessonDialog: Dialog? = null
@@ -99,7 +101,9 @@ class MainActivity : Activity() {
         readyToInstall = state?.getBoolean("ready_install") == true
         val showConnection = fromWidget(intent) && intent.action == VolnaWidget.OPEN_CONNECTION
         if (showConnection) intent.action = null
-        page = if (showConnection) 0 else state?.getInt("page", 0) ?: 0
+        page = if (showConnection) 0 else (state?.getInt("page", 0) ?: 0).coerceIn(0, 1)
+        state?.getIntArray("offsets")?.takeIf { it.size == pageOffsets.size }?.copyInto(pageOffsets)
+        if (showConnection) pageOffsets[0] = 0
         notificationPromptHandled = state?.getBoolean("notification_prompt_handled") ?: false
         val prefs = Prefs.get(this)
         if (prefs.contains("vless_profile") || prefs.contains("builtin_route")) {
@@ -182,6 +186,7 @@ class MainActivity : Activity() {
         handler.removeCallbacks(renderConnection)
         renderPending.set(false)
         updateWave?.end()
+        deck.finish()
         screenAnimation?.end()
         powerIcon?.let { image ->
             (image.drawable as? AnimationDrawable)?.let { wave ->
@@ -226,6 +231,7 @@ class MainActivity : Activity() {
     override fun onDestroy() {
         updateWorker.shutdownNow()
         LinkService.removeListener(connectionChanged)
+        deck.finish()
         screenAnimation?.cancel()
         activeDialog?.setOnDismissListener(null)
         activeDialog?.dismiss()
@@ -235,6 +241,8 @@ class MainActivity : Activity() {
 
     override fun onSaveInstanceState(out: Bundle) {
         out.putInt("page", page)
+        pageOffsets[page] = pageScroll.offset
+        out.putIntArray("offsets", pageOffsets.copyOf())
         out.putLong("snow_elapsed", winterSnow?.elapsedMillis() ?: snowClock.elapsed)
         if (lessonDialog?.isShowing == true) lesson?.let {
             out.putBoolean("guide_import", it.importing)
@@ -266,8 +274,8 @@ class MainActivity : Activity() {
         background = color(if (dark) "#0D1016" else "#F7F8FA")
         surface = color(if (dark) "#171C25" else "#FFFFFF")
         ink = color(if (dark) "#F1F4F9" else "#152033")
-        muted = color(if (dark) "#9BA8BA" else "#65758B")
-        line = color(if (dark) "#2A3342" else "#E5EAF1")
+        muted = color(if (dark) "#A9B6C9" else "#596B83")
+        line = color(if (dark) "#2D3747" else "#DFE6EF")
         accent = color(if (dark) "#8CB5FF" else "#285CE8")
         tint = color(if (dark) "#243654" else "#EAF0FF")
         window.statusBarColor = background
@@ -319,9 +327,14 @@ class MainActivity : Activity() {
     private fun navigate(destination: Int) {
         if (destination == page) return
         brandTaps = 0
-        val direction = if (destination > page) 1 else -1
+        screenAnimation?.end()
+        pageOffsets[page] = pageScroll.offset
+        pageScroll.stopNestedScroll()
         page = destination
-        render(direction = direction)
+        updateHeader()
+        pageScroll = deck.existing(page) ?: createPage()
+        deck.show(pageScroll, visible && motionEnabled())
+        updateConnection()
     }
 
     private fun onBrandTap() {
@@ -343,9 +356,8 @@ class MainActivity : Activity() {
         startActivity(Intent(this, WaveEasterEggActivity::class.java), options.toBundle())
     }
 
-    private fun render(direction: Int = 0, revealTheme: Boolean = false, scrollY: Int = 0) {
-        screenAnimation?.cancel()
-        val previous = screen.getChildAt(0)
+    private fun clearConnectionViews() {
+        (powerIcon?.drawable as? AnimationDrawable)?.stop()
         lastStage = null
         stateText = null
         statusChip = null
@@ -356,17 +368,21 @@ class MainActivity : Activity() {
         actionLabel = null
         errorAction = null
         telegramButton = null
-        root = column().apply { setBackgroundColor(this@MainActivity.background) }
+    }
+
+    private fun pageInset(): Int {
+        val width = resources.configuration.screenWidthDp
+        return dp(maxOf(if (width < 380) 16 else 22, (width - 560) / 2))
+    }
+
+    private fun makeHeader(): FrameLayout {
         val winter = winterEnabled(this)
-        winterSnow?.setPlaying(false)
-        winterSnow = if (winter && page == 0 && !snowClock.finished && motionEnabled())
-            WinterSnow(this, accent, snowClock) else null
-        val header = (winterSnow ?: row()).apply {
-            gravity = Gravity.CENTER_VERTICAL
-            setPadding(dp(24), dp(12), dp(20), dp(6))
+        val compact = compactLandscape()
+        val bar = row().apply {
+            val inset = pageInset()
+            setPadding(inset, if (compact) 0 else dp(8), inset, if (compact) 0 else dp(5))
         }
-        winterSnow?.setPlaying(visible)
-        val brand = row().apply { minimumHeight = dp(56) }
+        val brand = row().apply { minimumHeight = dp(if (compact) 48 else 56) }
         val mark = FrameLayout(this)
         mark.addView(icon(R.drawable.ic_wave, accent, 28), FrameLayout.LayoutParams(dp(28), dp(28), Gravity.CENTER))
         if (winter) {
@@ -377,7 +393,7 @@ class MainActivity : Activity() {
             mark.addView(hat, FrameLayout.LayoutParams(dp(22), dp(22), Gravity.TOP or Gravity.START))
         }
         add(brand, mark, lp(dp(30), dp(44)))
-        val brandName = text("Волна", 26f, ink, 650).apply {
+        val brandName = text("Волна", if (compact) 21f else 25f, ink, 650).apply {
             maxLines = 1
             ellipsize = android.text.TextUtils.TruncateAt.END
         }
@@ -387,69 +403,115 @@ class MainActivity : Activity() {
         brand.isFocusable = true
         brand.isSoundEffectsEnabled = false
         brand.setOnClickListener { onBrandTap() }
-        add(header, brand, lp(0, -2).apply { weight = 1f })
-        val headerAction = iconButton(if (page == 0) R.drawable.ic_settings_2 else R.drawable.ic_x, if (page == 0) "Настройки" else "Закрыть настройки") { navigate(1 - page) }
-        add(header, headerAction, lp(dp(48), dp(48)))
-        add(root, header)
-        val scroll = ScrollView(this).apply { isVerticalScrollBarEnabled = false; isFillViewport = true; clipToPadding = true }
-        content = column().apply { setPadding(dp(24), dp(10), dp(24), dp(28)) }
-        pageScroll = scroll
-        scroll.addView(content)
-        add(root, scroll, lp(-1, 0).apply { weight = 1f })
-        if (page == 0) connectionPage() else settingsPage()
-        val bottom = row().apply { setBackgroundColor(surface); setPadding(dp(16), dp(10), dp(16), dp(12)) }
-        for (index in 0..1) {
-            val item = column().apply {
-                minimumHeight = dp(62); gravity = Gravity.CENTER; setPadding(0, dp(8), 0, dp(8)); background = ripple(if (index == page) tint else surface, 16)
-                contentDescription = if (index == 0) "Подключение" else "Настройки"
-                id = if (index == 0) R.id.tab_connection else R.id.tab_settings
-            }
-            add(item, icon(if (index == 0) R.drawable.ic_link else R.drawable.ic_sliders_horizontal, if (index == page) accent else muted, 22), lp(dp(22), dp(22)))
-            space(item, 5); add(item, text(if (index == 0) "Подключение" else "Настройки", 12f, if (index == page) accent else muted, if (index == page) 600 else 450).apply { gravity = Gravity.CENTER }, lp(-2, -2))
-            item.isSelected = index == page
-            respond(item) { navigate(index) }
-            add(bottom, item, lp(0, -2).apply { weight = 1f; if (index == 0) rightMargin = dp(10) })
+        add(bar, brand, lp(0, -2).apply { weight = 1f })
+        headerAction = iconButton(R.drawable.ic_settings_2, "Настройки") { navigate(1 - page) }
+        add(bar, headerAction, lp(dp(48), dp(48)))
+        return FrameLayout(this).apply { addView(bar, FrameLayout.LayoutParams(-1, -2)) }
+    }
+
+    private fun updateHeader() {
+        val home = page == 0
+        headerAction.contentDescription = if (home) "Настройки" else "Закрыть настройки"
+        val image = headerAction.getChildAt(0) as ImageView
+        image.setImageResource(if (home) R.drawable.ic_settings_2 else R.drawable.ic_x)
+        winterSnow?.let {
+            it.setPlaying(false)
+            header.removeView(it)
         }
-        add(root, View(this).apply { setBackgroundColor(line) }, lp(-1, dp(1)))
-        add(root, bottom)
+        winterSnow = if (home && !snowClock.finished && motionEnabled() && winterEnabled(this))
+            WinterSnow(this, accent, snowClock).also {
+                header.addView(it, 0, FrameLayout.LayoutParams(-1, -1))
+                it.setPlaying(visible)
+            } else null
+    }
+
+    private fun createPage(): RoutePage {
+        val inset = pageInset()
+        val content = column().apply { setPadding(inset, dp(10), inset, dp(28)) }
+        if (page == 0) connectionPage(content) else settingsPage(content)
+        return RoutePage(this, page, pageOffsets[page]).apply { addView(content) }
+    }
+
+    private fun makeTabs(): TabStrip {
+        val compact = compactLandscape()
+        val inset = (pageInset() - dp(4)).coerceAtLeast(dp(10))
+        val vertical = dp(if (compact) 3 else 7)
+        val tabs = TabStrip(this, tint).apply {
+            setBackgroundColor(surface)
+            setPadding(inset, vertical, inset, vertical)
+            isBaselineAligned = false
+        }
+        val colors = ColorStateList(arrayOf(intArrayOf(android.R.attr.state_selected), intArrayOf()), intArrayOf(accent, muted))
+        for (index in 0..1) {
+            val label = if (index == 0) "Подключение" else "Настройки"
+            val item = (if (compact) row() else column()).apply {
+                minimumHeight = dp(if (compact) 48 else 58)
+                gravity = Gravity.CENTER
+                setPadding(dp(4), dp(6), dp(4), dp(6))
+                background = ripple(Color.TRANSPARENT, 17)
+                contentDescription = label
+                id = if (index == 0) R.id.tab_connection else R.id.tab_settings
+                isFocusable = true
+                setOnClickListener { navigate(index) }
+            }
+            val image = icon(if (index == 0) R.drawable.ic_link else R.drawable.ic_sliders_horizontal)
+            image.imageTintList = colors
+            add(item, image, lp(dp(22), dp(22)))
+            val caption = text(label, 12f, muted, 550).apply {
+                gravity = Gravity.CENTER
+                setTextColor(colors)
+                importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
+            }
+            add(item, caption, lp(-2, -2).apply {
+                if (compact) marginStart = dp(8) else topMargin = dp(4)
+            })
+            add(tabs, item, lp(0, -1).apply {
+                weight = 1f
+                if (index == 0) marginEnd = dp(8)
+            })
+        }
+        return tabs
+    }
+
+    private fun render(revealTheme: Boolean = false) {
+        if (::deck.isInitialized) deck.finish()
+        screenAnimation?.end()
+        val previous = screen.getChildAt(0)
+        clearConnectionViews()
+        winterSnow?.setPlaying(false)
+        winterSnow = null
+        val next = column().apply { setBackgroundColor(this@MainActivity.background) }
+        header = makeHeader()
+        updateHeader()
+        add(next, header)
+        val tabs = makeTabs()
+        deck = PageDeck(this, tabs) { if (it == 1) clearConnectionViews() }
+        pageScroll = createPage()
+        deck.show(pageScroll, false)
+        add(next, deck, lp(-1, 0).apply { weight = 1f })
+        add(next, View(this).apply { setBackgroundColor(line) }, lp(-1, 1))
+        add(next, tabs)
         updateConnection()
-        val next = root
-        if (scrollY > 0) scroll.post { scroll.scrollTo(0, scrollY) }
-        if (previous == null || !visible || (direction == 0 && !revealTheme) || !motionEnabled()) {
+        if (previous == null || !visible || !revealTheme || !motionEnabled() || screen.height == 0) {
             screen.removeAllViews()
             screen.addView(next)
             return
         }
         previous.importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS
+        val height = screen.height
+        val clip = android.graphics.Rect(0, height, screen.width, height)
+        next.clipBounds = clip
         screen.addView(next)
-        val distance = dp(24) * direction.toFloat()
-        val revealHeight = screen.height
-        val width = screen.width
-        if (revealTheme) next.clipBounds = android.graphics.Rect(0, revealHeight, width, revealHeight)
-        else {
-            next.alpha = 0f
-            next.translationX = distance
-        }
-        val clip = if (revealTheme) android.graphics.Rect(0, 0, width, revealHeight) else null
-        val transition = ValueAnimator.ofFloat(0f, 1f).apply {
-            duration = if (revealTheme) 380L else 270L
+        val transition = ValueAnimator.ofInt(height, 0).apply {
+            duration = 320L
             interpolator = easing
             addUpdateListener {
-                val progress = it.animatedFraction
-                if (clip != null) {
-                    clip.top = ((1f - progress) * revealHeight).roundToInt()
-                    next.clipBounds = clip
-                } else {
-                    next.alpha = progress
-                    next.translationX = (1f - progress) * distance
-                    previous.translationX = -distance * progress
-                }
+                clip.top = it.animatedValue as Int
+                next.clipBounds = clip
             }
             addListener(object : android.animation.AnimatorListenerAdapter() {
                 override fun onAnimationEnd(animation: android.animation.Animator) {
                     next.clipBounds = null
-                    next.alpha = 1f
-                    next.translationX = 0f
                     screen.removeView(previous)
                     if (screenAnimation === animation) screenAnimation = null
                 }
@@ -459,9 +521,12 @@ class MainActivity : Activity() {
         transition.start()
     }
 
-    private fun refreshPage() = render(scrollY = pageScroll.scrollY)
+    private fun refreshPage(revealTheme: Boolean = false) {
+        pageOffsets[page] = pageScroll.offset
+        render(revealTheme)
+    }
 
-    private fun connectionPage() {
+    private fun connectionPage(content: LinearLayout) {
         val hero = column().apply { gravity = Gravity.CENTER_HORIZONTAL; setPadding(0, dp(10), 0, dp(10)) }
         statusChip = text("Не подключено", 12f, muted, 550).apply {
             gravity = Gravity.CENTER; setPadding(dp(14), dp(7), dp(14), dp(7)); background = shape(surface, 40)
@@ -528,7 +593,12 @@ class MainActivity : Activity() {
     private fun wideLesson() = resources.configuration.screenWidthDp >= 540 &&
         resources.configuration.screenHeightDp < 520
 
-    private fun dialogWidth() = minOf(dp(440), resources.displayMetrics.widthPixels - dp(32))
+    private fun compactLandscape() = resources.configuration.let {
+        it.screenHeightDp <= 400 && it.screenWidthDp >= 500
+    }
+
+    private fun dialogWidth() = minOf(dp(if (compactLandscape()) 620 else 440),
+        resources.displayMetrics.widthPixels - dp(32))
 
     private fun modal(
         title: String,
@@ -539,6 +609,8 @@ class MainActivity : Activity() {
         onDismiss: (() -> Unit)? = null,
         guideFooter: View? = null,
         back: (() -> Unit)? = null,
+        choiceList: ListView? = null,
+        choiceFilter: View? = null,
         body: (LinearLayout, Dialog) -> Unit = { _, _ -> }
     ): Dialog {
         activeDialog?.dismiss()
@@ -563,11 +635,16 @@ class MainActivity : Activity() {
         add(header, heading, lp(0, -2).apply { weight = 1f })
         if (dismissible) add(header, iconButton(R.drawable.ic_x, "Закрыть диалог") { modal.dismiss() }, lp(dp(48), dp(48)))
         add(panel, header)
+        if (choiceFilter != null) {
+            add(panel, choiceFilter)
+            space(panel, 6)
+        }
 
-        val contents = column().apply { setPadding(dp(4), dp(4), dp(4), 0) }
-        if (message != null) add(contents, text(message, 14f, muted))
-        body(contents, modal)
-        val scroller = ScrollView(this).apply {
+        val scroller = choiceList ?: ScrollView(this).apply {
+            val contents = column().apply { setPadding(dp(4), dp(4), dp(4), 0) }
+            if (message != null) add(contents, text(message, 14f, muted))
+            body(contents, modal)
+            if (message != null) isScrollbarFadingEnabled = false
             overScrollMode = View.OVER_SCROLL_IF_CONTENT_SCROLLS
             addView(contents)
         }
@@ -578,14 +655,39 @@ class MainActivity : Activity() {
         }
         if (secondary != null || primary != null) {
             space(panel, 14)
-            for (action in listOfNotNull(primary, secondary)) {
-                if (action === secondary && primary != null) space(panel, 6)
-                add(panel, modalButton(action.label, action === primary) {
-                    if (action.validate?.invoke() != false) {
-                        modal.dismiss()
-                        action.run()
+            fun button(action: ModalAction) = modalButton(action.label, action === primary) {
+                if (action.validate?.invoke() != false) {
+                    modal.dismiss()
+                    action.run()
+                }
+            }
+            if (primary != null && secondary != null) {
+                val actions = object : LinearLayout(this@MainActivity) {
+                    private var inline: Boolean? = null
+
+                    override fun onMeasure(width: Int, height: Int) {
+                        val wide = compactLandscape() && MeasureSpec.getSize(width) >= dp(390)
+                        if (inline != wide) {
+                            inline = wide
+                            orientation = if (wide) HORIZONTAL else VERTICAL
+                            gravity = Gravity.CENTER_VERTICAL
+                            for (i in 0..1) {
+                                val p = getChildAt(i).layoutParams as LinearLayout.LayoutParams
+                                p.width = if (wide) 0 else LayoutParams.MATCH_PARENT
+                                p.weight = if (wide) 1f else 0f
+                                p.leftMargin = if (wide && i == 1 && layoutDirection != LAYOUT_DIRECTION_RTL) dp(8) else 0
+                                p.rightMargin = if (wide && i == 1 && layoutDirection == LAYOUT_DIRECTION_RTL) dp(8) else 0
+                                p.topMargin = if (!wide && i == 1) dp(6) else 0
+                            }
+                        }
+                        super.onMeasure(width, height)
                     }
-                })
+                }
+                add(actions, button(primary))
+                add(actions, button(secondary))
+                add(panel, actions)
+            } else {
+                add(panel, button(primary ?: checkNotNull(secondary)))
             }
         }
         modal.setContentView(panel)
@@ -640,17 +742,79 @@ class MainActivity : Activity() {
         selected: Int? = null,
         primary: ModalAction? = null,
         secondary: ModalAction? = null,
+        mainProfile: Int = -1,
         onChoice: (Int) -> Unit
     ) {
-        modal(title, primary = primary, secondary = secondary) { body, dialog ->
-            labels.forEachIndexed { index, label ->
-                if (index > 0) space(body, 6)
+        val list = ListView(ContextThemeWrapper(this, dialogStyle())).apply {
+            divider = ColorDrawable(Color.TRANSPARENT)
+            dividerHeight = dp(6)
+            selector = ColorDrawable(Color.TRANSPARENT)
+            overScrollMode = View.OVER_SCROLL_IF_CONTENT_SCROLLS
+            isVerticalScrollBarEnabled = true
+            isScrollbarFadingEnabled = false
+            setPadding(dp(4), dp(4), dp(6), 0)
+        }
+        val positions = if (labels.size > 16) IntArray(labels.size) { it } else null
+        val items = object : BaseAdapter() {
+            private var matches = labels.size
+            fun filter(query: String) {
+                if (positions == null) return
+                matches = 0
+                for (i in labels.indices) {
+                    if (query.isEmpty() || labels[i].contains(query, ignoreCase = true)) positions[matches++] = i
+                }
+                notifyDataSetChanged()
+                list.setSelection(0)
+            }
+
+            fun original(position: Int) = if (position in 0 until matches) positions?.get(position) ?: position else -1
+            override fun getCount() = if (matches == 0 && positions != null) 1 else matches
+            override fun getItem(position: Int) = labels.getOrNull(original(position)) ?: "Профили не найдены"
+            override fun getItemId(position: Int) = original(position).toLong()
+            override fun areAllItemsEnabled() = mainProfile < 0 && positions == null
+            override fun isEnabled(position: Int) = original(position).let { it >= 0 && it != mainProfile }
+            override fun getViewTypeCount() = 4
+            override fun getItemViewType(position: Int) = when (original(position)) {
+                -1 -> 3
+                mainProfile -> 2
+                selected -> 1
+                else -> 0
+            }
+
+            override fun getView(position: Int, convertView: View?, parent: ViewGroup): View {
+                val index = original(position)
+                if (index < 0) return convertView ?: text(getItem(position), 14f, muted).apply {
+                    gravity = Gravity.CENTER
+                    minHeight = dp(52)
+                    isEnabled = false
+                    accessibilityLiveRegion = View.ACCESSIBILITY_LIVE_REGION_POLITE
+                }
                 val checked = index == selected
-                val option = row().apply {
+                val locked = index == mainProfile
+                val option = convertView as? LinearLayout ?: row().apply {
                     minimumHeight = dp(52)
                     setPadding(dp(14), dp(10), dp(14), dp(10))
-                    background = ripple(if (checked) tint else surface, 14, if (checked) 0 else line)
-                    contentDescription = label
+                    background = if (locked) shape(this@MainActivity.background, 14, line)
+                        else ripple(if (checked) tint else surface, 14, if (checked) 0 else line)
+                    isEnabled = !locked
+                    val label = text("", 15f, if (locked) muted else if (checked) accent else ink,
+                        if (checked) 600 else 450).apply {
+                        importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
+                    }
+                    tag = label
+                    if (locked) {
+                        val details = column()
+                        add(details, label)
+                        space(details, 4)
+                        add(details, text("Основной · нельзя выбрать запасным", 13f, muted).apply {
+                            importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
+                        })
+                        add(this, details)
+                    } else {
+                        add(this, label, lp(0, -2).apply { weight = 1f })
+                        if (selected == null || checked)
+                            addView(icon(if (checked) R.drawable.ic_check else R.drawable.ic_chevron_right, if (checked) accent else muted, 20))
+                    }
                     accessibilityDelegate = object : View.AccessibilityDelegate() {
                         override fun onInitializeAccessibilityNodeInfo(host: View, info: android.view.accessibility.AccessibilityNodeInfo) {
                             super.onInitializeAccessibilityNodeInfo(host, info)
@@ -660,14 +824,63 @@ class MainActivity : Activity() {
                         }
                     }
                 }
-                add(option, text(label, 15f, if (checked) accent else ink, if (checked) 600 else 450).apply {
-                    importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
-                }, lp(0, -2).apply { weight = 1f })
-                if (selected == null || checked)
-                    option.addView(icon(if (checked) R.drawable.ic_check else R.drawable.ic_chevron_right, if (checked) accent else muted, 20))
-                respond(option) { dialog.dismiss(); onChoice(index) }
-                add(body, option)
+                val label = labels[index]
+                (option.tag as TextView).text = label
+                option.contentDescription = if (locked) "$label. Основной профиль, недоступен для резерва" else label
+                return option
             }
+        }
+        list.adapter = items
+        val filter = if (positions == null) null else profileSearch(items::filter)
+        val dialog = modal(title, primary = primary, secondary = secondary, choiceList = list, choiceFilter = filter)
+        if (positions != null && selected != null && selected > 0) list.setSelection(selected)
+        list.setOnItemClickListener { _, _, position, id ->
+            val index = items.original(position)
+            if (index in labels.indices && index.toLong() == id && index != mainProfile && dialog.isShowing) {
+                dialog.dismiss()
+                onChoice(index)
+            }
+        }
+    }
+
+    private fun profileSearch(filter: (String) -> Unit): View {
+        val field = EditText(this).apply {
+            hint = "Найти профиль"
+            setTextSize(15f)
+            setTextColor(ink)
+            setHintTextColor(muted)
+            setPadding(dp(14), 0, dp(4), 0)
+            setCompoundDrawablesRelativeWithIntrinsicBounds(
+                getDrawable(R.drawable.ic_search)?.mutate()?.apply { setTint(muted) }, null, null, null)
+            compoundDrawablePadding = dp(8)
+            background = null
+            isSingleLine = true
+            inputType = android.text.InputType.TYPE_CLASS_TEXT or android.text.InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS
+            minHeight = dp(48)
+            imeOptions = android.view.inputmethod.EditorInfo.IME_ACTION_DONE or
+                android.view.inputmethod.EditorInfo.IME_FLAG_NO_PERSONALIZED_LEARNING
+            importantForAutofill = View.IMPORTANT_FOR_AUTOFILL_NO
+            isSaveEnabled = false
+        }
+        val clear = FrameLayout(this).apply {
+            contentDescription = "Очистить поиск"
+            background = ripple(Color.TRANSPARENT, 14)
+            addView(icon(R.drawable.ic_x, muted, 18), FrameLayout.LayoutParams(dp(18), dp(18), Gravity.CENTER))
+            respond(this) { field.text.clear() }
+            visibility = View.GONE
+        }
+        field.addTextChangedListener(object : android.text.TextWatcher {
+            override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) = Unit
+            override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) = Unit
+            override fun afterTextChanged(s: android.text.Editable) {
+                clear.visibility = if (s.isEmpty()) View.GONE else View.VISIBLE
+                filter(s.toString().trim())
+            }
+        })
+        return row().apply {
+            background = shape(this@MainActivity.background, 14, line)
+            add(this, field, lp(0, -2).apply { weight = 1f })
+            add(this, clear, lp(dp(48), dp(48)))
         }
     }
 
@@ -735,7 +948,7 @@ class MainActivity : Activity() {
             actions.add(delete)
             choices(entry.name, actions, secondary = ModalAction("Назад") { manageProfiles() }) { index ->
                 when (actions[index]) {
-                    "Обновить подписку" -> loadProfiles(entry.source)
+                    "Обновить подписку" -> loadProfiles(entry.source, manual = false)
                     "Вернуть предыдущие профили" -> confirmRollback(entry.source)
                     else -> modal(
                         "$delete?",
@@ -761,11 +974,15 @@ class MainActivity : Activity() {
 
     private fun chooseBackup() {
         val primary = Profiles.selected(this)?.id
-        val entries = Profiles.list(this).filter { it.id != primary }
+        val entries = Profiles.list(this)
         val backup = Profiles.backup(this)
+        val main = entries.indexOfFirst { it.id == primary }
         choices("Запасной профиль", listOf("Выключен") + entries.map { it.name },
-            (entries.indexOfFirst { it.id == backup?.id } + 1)) { index ->
-            Profiles.setBackup(this, if (index == 0) "" else entries[index - 1].id)
+            entries.indexOfFirst { it.id == backup?.id } + 1, mainProfile = if (main == -1) -1 else main + 1) { index ->
+            if (!Profiles.setBackup(this, if (index == 0) "" else entries[index - 1].id)) {
+                modal("Список изменился", "Выберите запасной профиль ещё раз.",
+                    primary = ModalAction("ОК", ::chooseBackup))
+            }
             refreshPage()
         }
     }
@@ -803,13 +1020,17 @@ class MainActivity : Activity() {
             })
     }
 
-    private fun importProfiles() {
+    private fun importProfiles() = importProfiles("")
+
+    private fun importProfiles(draft: String, editOffset: Int = -1) {
         val field = EditText(ContextThemeWrapper(this, dialogStyle())).apply {
             hint = "https://… или vless://…"
             inputType = android.text.InputType.TYPE_CLASS_TEXT or android.text.InputType.TYPE_TEXT_FLAG_MULTI_LINE or
                 android.text.InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS
             imeOptions = android.view.inputmethod.EditorInfo.IME_FLAG_NO_PERSONALIZED_LEARNING
             importantForAutofill = View.IMPORTANT_FOR_AUTOFILL_NO
+            isSaveEnabled = false
+            if (draft.isNotEmpty()) setText(draft)
             maxLines = 5
             minLines = 2
             setTextColor(ink)
@@ -819,28 +1040,36 @@ class MainActivity : Activity() {
             background = shape(this@MainActivity.background, 12, line)
         }
         modal(
-            "Импорт профилей", "Вставьте HTTPS-ссылку подписки или ссылки VLESS или Hysteria 2.",
-            primary = ModalAction("Импортировать") { loadProfiles(field.text.toString()) }.apply {
-                validate = {
-                    val filled = field.text.isNotBlank()
-                    if (!filled) {
-                        field.requestFocus()
-                        field.error = "Вставьте ссылку на профиль или HTTPS-подписку"
-                    }
-                    filled
-                }
-            },
+            "Импорт профилей", "Вставьте одну HTTPS-подписку или ссылки VLESS и Hysteria 2, каждую с новой строки.",
+            primary = ModalAction("Импортировать") { loadProfiles(field.text.toString(), manual = true) },
             secondary = ModalAction("Отмена", ::chooseRoute)
         ) { body, _ ->
             space(body, 14)
             add(body, field)
         }
+        if (editOffset in draft.indices) {
+            field.requestFocus()
+            field.setSelection(editOffset)
+            field.post {
+                if (field.isAttachedToWindow && field.selectionStart == editOffset) field.bringPointIntoView(editOffset)
+            }
+        }
     }
 
     private var importingProfiles = false
 
-    private fun loadProfiles(input: String) {
+    private fun importProblem(message: String, draft: String?, editOffset: Int = -1) {
+        val edit = { if (draft != null) importProfiles(draft, editOffset) }
+        modal("Не удалось импортировать", message, primary = ModalAction("ОК", edit),
+            dismissible = false, back = { activeDialog?.dismiss(); edit() })
+    }
+
+    private fun loadProfiles(input: String, manual: Boolean) {
         if (importingProfiles) return
+        if (input.isBlank()) {
+            importProblem("Вставьте ссылку на профиль или HTTPS-подписку.", "")
+            return
+        }
         importingProfiles = true
         val progress = modal("Загружаем профили…", dismissible = false) { body, _ ->
             if (motionEnabled()) add(body, ProgressBar(this).apply {
@@ -850,16 +1079,21 @@ class MainActivity : Activity() {
         }
         val context = applicationContext
         Thread({
-            val result = runCatching { Profiles.importInput(context, input) }
+            val result = runCatching { Profiles.importProfiles(context, input) }
             runOnUiThread {
                 importingProfiles = false
                 if (!isDestroyed && !isFinishing) {
                     progress.dismiss()
                     result.onSuccess {
                         profilesChanged()
-                        toast("Профилей в импорте: $it")
+                        if (it.skipped == 0) toast("Профилей в импорте: ${it.count}")
+                        else modal("Часть ссылок пропущена",
+                            "Принято — ${it.count}, пропущено — ${it.skipped}.\n${it.firstProblem}",
+                            primary = ModalAction("ОК") {},
+                            secondary = if (manual) ModalAction("Исправить") { importProfiles(input, it.editOffset) } else null)
                     }.onFailure {
-                        toast(if (it is IllegalArgumentException) it.message ?: "Проверьте ссылку" else "Не удалось загрузить или сохранить подписку")
+                        importProblem(ProfileProblem.describe(it), if (manual) input else null,
+                            (it as? ProfileProblem)?.editOffset ?: -1)
                     }
                 }
             }
@@ -871,37 +1105,96 @@ class MainActivity : Activity() {
         refreshPage()
     }
 
-    private fun section(title: String): LinearLayout {
-        space(content, 22); add(content, text(title, 13f, muted, 550).apply { setPadding(dp(2), 0, 0, dp(10)) })
-        return column().apply { background = shape(surface, 20, line); clipToOutline = true; add(content, this) }
+    private fun LinearLayout.section(title: String): LinearLayout {
+        space(this, 21)
+        add(this, text(title, 14f, accent, 600).apply {
+            setPadding(dp(4), 0, 0, dp(9))
+            if (Build.VERSION.SDK_INT >= 28) isAccessibilityHeading = true
+        })
+        val card = column().apply {
+            background = shape(surface, 20).apply { setStroke(1, line) }
+            clipToOutline = true
+        }
+        add(this, card)
+        return card
     }
-    private fun settingRow(parent: LinearLayout, resource: Int, title: String, caption: String? = null, action: (() -> Unit)? = null): LinearLayout {
-        val item = row().apply { setPadding(dp(16), dp(16), dp(16), dp(16)); if (action != null) background = ripple(surface, 16) }
-        item.addView(icon(resource, muted, 22))
-        val words = column(); add(words, text(title, 15f, ink, 500))
-        if (caption != null) { space(words, 5); add(words, text(caption, 12f, muted)) }
-        add(item, words, lp(0, -2).apply { weight = 1f; leftMargin = dp(14) })
-        if (action != null) { item.addView(icon(R.drawable.ic_chevron_right, muted, 18)); respond(item, action) }
-        add(parent, item); return item
+    private fun showRowIcons() = resources.configuration.let { it.screenWidthDp / it.fontScale >= 265f }
+    private fun textInset() = dp(if (showRowIcons()) 57 else 13)
+
+    private fun rowFeedback() = RippleDrawable(
+        ColorStateList.valueOf(if (dark) 0x228CB5FF else 0x18285CE8), null, ColorDrawable(Color.WHITE)
+    )
+
+    private fun settingRow(parent: LinearLayout, resource: Int, title: String, caption: String? = null,
+                           endIcon: Int = R.drawable.ic_chevron_right, action: (() -> Unit)? = null): LinearLayout {
+        val item = row().apply {
+            minimumHeight = dp(58)
+            setPadding(dp(13), dp(14), dp(14), dp(14))
+            background = rowFeedback()
+        }
+        if (showRowIcons()) {
+            val symbol = icon(resource, accent).apply {
+                background = shape(tint, 11)
+                setPadding(dp(6), dp(6), dp(6), dp(6))
+            }
+            add(item, symbol, lp(dp(33), dp(33)))
+        }
+        val words = column()
+        add(words, text(title, 15f, ink, 550))
+        if (caption != null) {
+            space(words, 4)
+            add(words, text(caption, 12.5f, muted).apply { setLineSpacing(dp(2).toFloat(), 1f) })
+        }
+        add(item, words, lp(0, -2).apply {
+            weight = 1f
+            marginStart = if (showRowIcons()) dp(11) else 0
+            marginEnd = dp(10)
+        })
+        if (action != null) {
+            item.addView(icon(endIcon, muted, 18))
+            item.isFocusable = true
+            item.setOnClickListener { action() }
+        }
+        add(parent, item)
+        return item
     }
-    private fun divider(parent: LinearLayout) = add(parent, View(this).apply { setBackgroundColor(line) }, lp(-1, dp(1)).apply { leftMargin = dp(52); rightMargin = dp(16) })
+
+    private fun divider(parent: LinearLayout) = add(parent, View(this).apply { setBackgroundColor(line) },
+        lp(-1, 1).apply { marginStart = textInset(); marginEnd = dp(14) })
+
     private fun toggle(parent: LinearLayout, resource: Int, title: String, hint: String, key: String, default: Boolean) {
         val item = settingRow(parent, resource, title, hint)
         val switch = Switch(this).apply {
-            isChecked = Prefs.get(this@MainActivity).getBoolean(key, default); contentDescription = title
-            buttonTintListCompat()
+            showText = false
+            splitTrack = false
+            switchMinWidth = dp(46)
+            thumbTextPadding = 0
+            val rim = dp(3)
+            val dot = shape(Color.WHITE, 10).apply { setSize(dp(20), dp(20)) }
+            thumbDrawable = android.graphics.drawable.LayerDrawable(arrayOf(dot)).apply {
+                setLayerInset(0, 0, rim, 0, rim)
+            }
+            val track = shape(Color.WHITE, 13).apply { setSize(dp(46), dp(26)) }
+            trackDrawable = android.graphics.drawable.LayerDrawable(arrayOf(track)).apply {
+                setPadding(rim, 0, rim, 0)
+            }
+            thumbTintList = ColorStateList.valueOf(Color.WHITE)
+            trackTintList = ColorStateList(
+                arrayOf(intArrayOf(android.R.attr.state_checked), intArrayOf()),
+                intArrayOf(color(if (dark) "#477FF1" else "#285CE8"), color(if (dark) "#52617A" else "#8292AB"))
+            )
+            isChecked = Prefs.get(this@MainActivity).getBoolean(key, default)
+            contentDescription = title
             setOnCheckedChangeListener { _, checked ->
                 Prefs.get(this@MainActivity).edit().putBoolean(key, checked).apply()
-                when (key) {
-                    "motion" -> if (checked) snowClock = WinterSnow.Clock()
-                }
+                if (key == "motion" && checked) snowClock = WinterSnow.Clock()
+                if (!motionEnabled()) post { jumpDrawablesToCurrentState() }
             }
         }
         switch.importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
         switch.isFocusable = false
         item.addView(switch)
         item.contentDescription = "$title. $hint"
-        item.background = ripple(surface, 16)
         item.isFocusable = true
         item.setOnClickListener { switch.toggle() }
         item.accessibilityDelegate = object : View.AccessibilityDelegate() {
@@ -913,10 +1206,7 @@ class MainActivity : Activity() {
             }
         }
     }
-    private fun Switch.buttonTintListCompat() {
-        thumbTintList = ColorStateList(arrayOf(intArrayOf(android.R.attr.state_checked), intArrayOf()), intArrayOf(accent, muted))
-        trackTintList = ColorStateList(arrayOf(intArrayOf(android.R.attr.state_checked), intArrayOf()), intArrayOf(tint, line))
-    }
+
     private val updateWorker = java.util.concurrent.ThreadPoolExecutor(
         1, 1, 10L, java.util.concurrent.TimeUnit.SECONDS, java.util.concurrent.LinkedBlockingQueue()
     ).apply { allowCoreThreadTimeOut(true) }
@@ -949,7 +1239,22 @@ class MainActivity : Activity() {
     private var catalogBusy = false
     private var catalogRefreshPending = false
 
+    private fun stableSiteInPreview(manual: Boolean): Boolean {
+        if (!Updates.previewOnStableSite(this)) return false
+        if (manual) {
+            modal("Тестовая версия",
+                "На сайте опубликованы обновления для обычной «Волны». У тестовой версии другая подпись. Встроенные профили уже доступны.",
+                primary = ModalAction("Открыть сайт") {
+                    try { startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(Endpoints.site()))) }
+                    catch (_: ActivityNotFoundException) { toast("Установите браузер") }
+                },
+                secondary = ModalAction("Закрыть") {})
+        }
+        return true
+    }
+
     private fun syncCatalog(manual: Boolean) {
+        if (stableSiteInPreview(manual)) return
         val app = applicationContext
         val prefs = Prefs.get(app)
         val now = System.currentTimeMillis()
@@ -1004,7 +1309,7 @@ class MainActivity : Activity() {
             inputType = android.text.InputType.TYPE_CLASS_NUMBER
             setSingleLine()
             hint = "1024–65535"
-            if (port != 0) setText(port.toString())
+            if (port != 0) setText(String.format(java.util.Locale.ROOT, "%d", port))
             selectAll()
         }
         modal("Порт прокси", "Этот порт используется для всех профилей. Если его изменить, примените новый прокси в Telegram.",
@@ -1065,16 +1370,11 @@ class MainActivity : Activity() {
     }
 
     private fun autoCheckUpdates() {
-        val prefs = Prefs.get(this)
-        val now = System.currentTimeMillis()
-        val last = prefs.getLong("update_last_check", 0)
-        if (now >= last && now - last < 12 * 60 * 60 * 1000L) return
-        val retry = prefs.getLong("update_retry_after", 0)
-        if (retry - now in 1..900_000L && prefs.getString("update_retry_site", null) == Updates.site(this)) return
-        checkUpdates(false)
+        if (Updates.due(this, System.currentTimeMillis())) checkUpdates(false)
     }
 
     private fun checkUpdates(manual: Boolean) {
+        if (stableSiteInPreview(manual)) return
         val origin = Updates.site(this)
         if (origin.isEmpty()) {
             if (manual) chooseWebsite()
@@ -1101,13 +1401,9 @@ class MainActivity : Activity() {
                 updateBusy = false
                 checking?.dismiss()
                 if (origin != Updates.site(app)) return@runOnUiThread
+                Updates.recordCheck(app, origin, result.isSuccess, System.currentTimeMillis())
                 result.onSuccess { release ->
                     deferredRelease = release?.takeIf { it.origin == origin }
-                    Prefs.get(app).edit().remove("update_retry_after").remove("update_retry_site")
-                        .putLong("update_last_check", System.currentTimeMillis()).apply()
-                }.onFailure {
-                    Prefs.get(app).edit().putString("update_retry_site", origin)
-                        .putLong("update_retry_after", System.currentTimeMillis() + 900_000L).apply()
                 }
                 if (!visible) {
                     releaseHiddenScreen()
@@ -1296,11 +1592,11 @@ class MainActivity : Activity() {
         catch (_: SecurityException) { toast("Android запретил запуск установщика. Проверь разрешение на установку.") }
     }
 
-    private fun settingsPage() {
+    private fun settingsPage(content: LinearLayout) {
         add(content, text("Настройки", 30f, ink, 650)); space(content, 14)
 
         add(content, modalButton("Как пользоваться Волной", run = ::openHelp))
-        val appearance = section("Внешний вид")
+        val appearance = content.section("Внешний вид")
         settingRow(appearance, R.drawable.ic_sun_moon, "Тема", when (Prefs.get(this).getString("appearance", "system")) { "light" -> "Светлая"; "dark" -> "Тёмная"; else -> "Как на устройстве" }) { chooseTheme() }
         divider(appearance); toggle(appearance, R.drawable.ic_sliders_horizontal, "Анимации", "Переходы и отклики интерфейса", "motion", true)
         divider(appearance)
@@ -1320,20 +1616,20 @@ class MainActivity : Activity() {
                 VolnaWidget.refresh(this)
             }
         }
-        val connection = section("Подключение")
+        val connection = content.section("Подключение")
         settingRow(connection, R.drawable.ic_wifi, "Профиль", routeLabel()) { chooseRoute() }
         divider(connection); settingRow(connection, R.drawable.ic_shield_check, "Запасной профиль",
-            Profiles.backup(this)?.takeUnless { it.id == Profiles.selected(this)?.id }?.name ?: "Выключен", ::chooseBackup)
+            Profiles.backup(this)?.name ?: "Выключен", action = ::chooseBackup)
         divider(connection); toggle(connection, R.drawable.ic_refresh_cw, "Перебирать профили",
             "Если резерв не отвечает, пробовать другие профили из списка", "rotate_profiles", false)
         divider(connection); settingRow(connection, R.drawable.ic_wifi, "Диагностика прокси",
-            "Последняя попытка подключения", ::proxyDiagnostics)
+            "Последняя попытка подключения", action = ::proxyDiagnostics)
         val port = Prefs.localPort(this)
         divider(connection); settingRow(connection, R.drawable.ic_link, "Порт прокси",
-            if (port == 0) "Выберется при запуске" else port.toString(), ::chooseLocalPort)
+            if (port == 0) "Выберется при запуске" else port.toString(), action = ::chooseLocalPort)
         divider(connection); settingRow(connection, R.drawable.ic_power, "Мои профили", "Быстрое подключение") { quickConnectProfiles() }
         divider(connection); settingRow(connection, R.drawable.ic_sliders_horizontal, "Управление профилями",
-            "Удалить профиль или обновить подписку", ::manageProfiles)
+            "Удалить профиль или обновить подписку", action = ::manageProfiles)
         divider(connection); settingRow(connection, R.drawable.ic_shield_check, "Пароль прокси", "Свой для каждой установки") {
             showPassword()
         }
@@ -1342,13 +1638,14 @@ class MainActivity : Activity() {
                 description.extras = android.os.PersistableBundle().apply { putBoolean("android.content.extra.IS_SENSITIVE", true) }
             }); toast("Ссылка скопирована") } catch (_: IllegalStateException) { toast("Сначала запустите подключение") }
         }
-        val battery = section("Работа в фоне")
-        toggle(battery, R.drawable.ic_smartphone, "Запуск при открытии", "Включать соединение вместе с приложением", "open_start", false)
-        divider(battery); toggle(battery, R.drawable.ic_refresh_cw, "После перезагрузки", "Восстанавливать включённое соединение", "boot", false)
-        divider(battery); toggle(battery, R.drawable.ic_shield_check, "Напрямую через VPN", "Использовать VPN телефона вместо профиля", "sleep_vpn", false)
-        divider(battery); settingRow(battery, R.drawable.ic_battery, "Расход батареи", "Разрешить фоновую работу", ::showBatterySettings)
-        val updates = section("Обновления")
-        settingRow(updates, R.drawable.ic_link, "Адрес сайта", java.net.URI.create(Updates.site(this)).host ?: "Не задан", ::chooseWebsite)
+        val battery = content.section("Работа в фоне")
+        toggle(battery, R.drawable.ic_smartphone, "Запуск при открытии", "Подключаться при запуске", "open_start", false)
+        divider(battery); toggle(battery, R.drawable.ic_refresh_cw, "После перезагрузки", "Возобновлять работу, если прокси был включён", "boot", false)
+        divider(battery); toggle(battery, R.drawable.ic_shield_check, "Напрямую через VPN", "Через VPN телефона вместо профиля", "sleep_vpn", false)
+        divider(battery); settingRow(battery, R.drawable.ic_battery, "Расход батареи", "Разрешить фоновую работу", action = ::showBatterySettings)
+        val updates = content.section("Обновления")
+        val site = Uri.parse(Updates.site(this)).host?.replace("-", "-\u200B")?.replace(".", ".\u200B") ?: "Укажите адрес для обновлений"
+        settingRow(updates, R.drawable.ic_link, "Адрес сайта", site, action = ::chooseWebsite)
         divider(updates)
         settingRow(updates, R.drawable.ic_refresh_cw, "Обновить профили", "Каталог сайта «Волны»") { syncCatalog(true) }
         if (ProfileCatalog.canRollback(this)) {
@@ -1358,12 +1655,12 @@ class MainActivity : Activity() {
         divider(updates)
         settingRow(updates, R.drawable.ic_refresh_cw, "Проверить обновления", "Версия ${Updates.version(this)}") { checkUpdates(true) }
         CrashReport.read(this)?.let { report ->
-            val recovery = section("После сбоя")
+            val recovery = content.section("После сбоя")
             settingRow(recovery, R.drawable.ic_link, "Отчёт о сбое", "Просмотреть и скопировать") { showCrashReport(report) }
         }
-        val support = section("Поддержать проект")
+        val support = content.section("Поддержать проект")
         settingRow(support, R.drawable.ic_link, "Пожертвование", "ВТБ · 2200 2460 2273 3045") { copyDonationCard() }
-        divider(support); settingRow(support, R.drawable.ic_send, "Telegram проекта", "@TgUnlock2026") { openProjectTelegram() }
+        divider(support); settingRow(support, R.drawable.ic_send, "Telegram проекта", "@TgUnlock2026", endIcon = R.drawable.ic_arrow_up_right) { openProjectTelegram() }
         space(content, 24); add(content, text("Волна ${Updates.version(this)}", 13f, muted, 550).apply { gravity = Gravity.CENTER })
     }
     private fun proxyDiagnostics() {
@@ -1535,6 +1832,7 @@ class MainActivity : Activity() {
             space(details, if (wide) 6 else 12)
             add(details, hint)
             space(details, 8)
+            var lastStep = flow.index
             show = {
                 val step = flow.current
                 val position = flow.index
@@ -1554,7 +1852,14 @@ class MainActivity : Activity() {
                 val preview = lessonScene(step) { if (flow.index == position) move(true) }
                 frame.removeAllViews()
                 frame.addView(preview, FrameLayout.LayoutParams(-1, -2))
-                replay.visibility = if (motionEnabled()) View.VISIBLE else View.GONE
+                val animate = motionEnabled()
+                if (animate && lastStep != position) {
+                    preview.translationX = dp(if (position > lastStep) 16 else -16).toFloat()
+                    preview.alpha = 0.65f
+                    preview.animate().translationX(0f).alpha(1f).setInterpolator(easing).setDuration(210L).start()
+                }
+                lastStep = position
+                replay.visibility = if (animate) View.VISIBLE else View.GONE
                 replay.setOnClickListener { preview.replay() }
                 (body.parent as? ScrollView)?.scrollTo(0, 0)
             }
@@ -1692,10 +1997,9 @@ class MainActivity : Activity() {
         choices("Тема приложения", listOf("Как на устройстве", "Светлая", "Тёмная"), selected) { index ->
             if (index != selected) {
                 val previousDark = dark
-                val scroll = pageScroll.scrollY
                 prefs.edit().putString("appearance", values[index]).apply()
                 applyPalette()
-                render(revealTheme = previousDark != dark, scrollY = scroll)
+                refreshPage(revealTheme = previousDark != dark)
             }
         }
     }

@@ -54,7 +54,7 @@ public final class RawWebSocketTest {
     private static void verifyLengths() throws Exception {
         MemorySocket socket = new MemorySocket();
         RawWebSocket ws = new RawWebSocket(socket);
-        int[] sizes = {0, 1, 125, 126, 127, 2039, 2040, 2041, 2048, 4096, 8183, 8184, 8185, 8192, 16384, 32767, 32768, 32769, 65535, 65536, 1048577};
+        int[] sizes = {0, 1, 125, 126, 127, 1527, 1528, 1529, 1536, 2039, 2040, 2041, 2048, 4087, 4088, 4089, 4096, 8183, 8184, 8185, 8192, 16384, 32767, 32768, 32769, 65535, 65536, 1048577};
         for (int size : sizes) {
             byte[] data = payload(size, size);
             ws.send(data);
@@ -141,6 +141,7 @@ public final class RawWebSocketTest {
         rejectInvalidFrame((byte) 0x89, (byte) 126, (byte) 0, (byte) 0);
         rejectInvalidFrame((byte) 0xc2, (byte) 0);
         rejectInvalidFrame((byte) 0x82, (byte) 0x80);
+        rejectInvalidFrame((byte) 0x81, (byte) 1, (byte) '!');
         rejectInvalidFrame((byte) 0x83, (byte) 0);
         rejectInvalidFrame((byte) 0x88, (byte) 1, (byte) 0);
         rejectInvalidFrame((byte) 0x02, (byte) 0, (byte) 0x82, (byte) 0);
@@ -160,6 +161,82 @@ public final class RawWebSocketTest {
                 || readFrame(frames, 0x8a, 1)[0] != 7
                 || readFrame(frames, 0x80, 1)[0] != 4
                 || frames.read() != -1) throw new AssertionError("Outgoing fragment sequence");
+    }
+
+    private static void verifyMixedReceive() throws Exception {
+        int[] sizes = {0, 7, 2047, 2050, 63, 4095, 125, 126, 8191, 8192, 8193, 65535, 65536, 192731, 4};
+        ByteArrayOutputStream data = new ByteArrayOutputStream();
+        java.io.DataOutputStream out = new java.io.DataOutputStream(data);
+        for (int n : sizes) {
+            out.writeByte(0x82);
+            if (n < 126) out.writeByte(n);
+            else if (n < 65536) {
+                out.writeByte(126);
+                out.writeShort(n);
+            } else {
+                out.writeByte(127);
+                out.writeLong(n);
+            }
+            out.write(payload(n, n));
+            out.write(new byte[]{(byte) 0x89, 3, 4, 5, 6});
+        }
+        out.write(new byte[]{(byte) 0x88, 0});
+        for (int split : new int[]{1, 3, 124, 125, 126, 1535, 1536, 1537, 2047, 2048, 4096, 8191, 8192, 65536}) {
+            MemorySocket socket = new MemorySocket(new ByteArrayInputStream(data.toByteArray()) {
+                @Override public int read(byte[] b, int off, int len) {
+                    return super.read(b, off, Math.min(split, len));
+                }
+            });
+            RawWebSocket ws = new RawWebSocket(socket);
+            byte[] buf = new byte[16384];
+            for (int n : sizes) {
+                byte[] expected = payload(n, n);
+                for (int at = 0; at < n;) {
+                    int read = ws.read(buf);
+                    if (read <= 0 || read > n - at || !Arrays.equals(expected, at, at + read, buf, 0, read))
+                        throw new AssertionError("Corrupt frame " + n + " at " + at + ", split " + split);
+                    at += read;
+                }
+            }
+            if (ws.read(buf) != -1) throw new AssertionError("Missing close");
+            DataInputStream sent = socket.frames();
+            for (int ignored : sizes)
+                if (!Arrays.equals(readFrame(sent, 0x8a, 3), new byte[]{4,5,6})) throw new AssertionError("Ping lost");
+            readFrame(sent, 0x88, 0);
+            if (sent.read() != -1) throw new AssertionError("Extra control response");
+        }
+    }
+
+    private static void verifyAdaptiveReceive() throws Exception {
+        byte[] frame = payload(1100, 31);
+        ByteArrayOutputStream data = new ByteArrayOutputStream();
+        java.io.DataOutputStream out = new java.io.DataOutputStream(data);
+        for (int i = 0; i < 64; i++) {
+            out.writeByte(0x82);
+            out.writeByte(126);
+            out.writeShort(frame.length);
+            out.write(frame);
+        }
+        int[] largest = {0};
+        MemorySocket peer = new MemorySocket(new ByteArrayInputStream(data.toByteArray()) {
+            @Override public int read(byte[] b, int off, int len) {
+                largest[0] = Math.max(largest[0], len);
+                return super.read(b, off, len);
+            }
+        });
+        RawWebSocket ws = new RawWebSocket(peer);
+        byte[] input = new byte[2048];
+        for (int i = 0; i < 64; i++) {
+            for (int pos = 0; pos < frame.length;) {
+                int n = ws.read(input);
+                if (n <= 0 || n > frame.length - pos || !Arrays.equals(frame, pos, pos + n, input, 0, n))
+                    throw new AssertionError("Corruption while resizing the input buffer");
+                pos += n;
+            }
+            if (i < 16 && largest[0] > 1536) throw new AssertionError("Short burst retained a large buffer");
+        }
+        if (largest[0] != 8192) throw new AssertionError("Sustained transfer never grew the buffer");
+        ws.abort();
     }
 
     private static void verifyLargeReceive() throws Exception {
@@ -192,6 +269,8 @@ public final class RawWebSocketTest {
         verifyInvalidInput();
         verifyConcurrentSends();
         verifyOutgoingFragments();
+        verifyAdaptiveReceive();
         verifyLargeReceive();
+        verifyMixedReceive();
     }
 }

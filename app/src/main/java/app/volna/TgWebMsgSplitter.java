@@ -7,77 +7,61 @@ final class TgWebMsgSplitter {
         void write(byte[] buffer, int offset, int length, boolean last) throws IOException;
     }
 
-    private static final int LIMIT = 16 * 1024 * 1024;
-    private final boolean abridged;
-    private final byte[] header = new byte[4];
+    final boolean abridged;
+    int[] index = new int[8];
     private final byte[] encryptedHeader = new byte[4];
-    private int headerSize;
-    private int remaining;
-    private boolean passthrough;
 
     TgWebMsgSplitter(int tag) {
         abridged = tag == 0xefefefef;
-        passthrough = !abridged && tag != 0xeeeeeeee && tag != 0xdddddddd;
+        if (!abridged && tag != 0xeeeeeeee && tag != 0xdddddddd) index[0] = -1;
     }
 
-    boolean needsPlaintext(int length) {
-        return !passthrough && length > remaining;
-    }
-
-    void split(byte[] encrypted, byte[] plain, int length, Sink sink) throws IOException {
-        if (length < 0 || length > encrypted.length || (needsPlaintext(length) && (plain == null || length > plain.length)))
+    boolean transcode(NativeCrypto.Stream decrypt, NativeCrypto.Stream encrypt, byte[] data, int length, Sink sink)
+            throws IOException {
+        if (length < 0 || length > data.length || length > NativeCrypto.BUFFER_BYTES)
             throw new IllegalArgumentException("Invalid frame buffer length");
-        for (int offset = 0; offset < length;) {
-            int start = offset;
-            if (passthrough) {
-                sink.write(encrypted, start, length - start, true);
-                return;
-            }
-            if (remaining == 0) {
-                int carried = headerSize;
-                while (offset < length && headerSize < headerLength()) {
-                    header[headerSize] = plain[offset];
-                    encryptedHeader[headerSize++] = encrypted[offset++];
-                }
-                if (headerSize < headerLength()) return;
-
-                int payload = payloadLength();
-                if (payload <= 0 || payload > LIMIT - headerSize) {
-                    if (carried > 0) sink.write(encryptedHeader, 0, carried, true);
-                    headerSize = 0;
-                    passthrough = true;
-                    sink.write(encrypted, start, length - start, true);
-                    return;
-                }
-                remaining = payload;
-                headerSize = 0;
-                if (carried > 0) sink.write(encryptedHeader, 0, carried, false);
-            }
-            int count = Math.min(length - offset, remaining);
-            remaining -= count;
-            offset += count;
-            sink.write(encrypted, start, offset - start, remaining == 0);
+        if (length == 0) return false;
+        int remaining = index[0];
+        if (remaining < 0 || remaining >= length) {
+            NativeCrypto.transcodeBuffer(decrypt, encrypt, data, length, null);
+            if (remaining >= 0) index[0] -= length;
+            sink.write(data, 0, length, index[0] <= 0);
+            return index[0] <= 0;
         }
-    }
 
-    private int headerLength() {
-        if (!abridged) return 4;
-        return headerSize == 0 || (header[0] & 127) != 127 ? 1 : 4;
-    }
-
-    private int payloadLength() {
-        if (abridged) {
-            int words = headerSize == 1 ? header[0] & 127 :
-                    (header[1] & 255) | ((header[2] & 255) << 8) | ((header[3] & 255) << 16);
-            return words * 4;
+        int carried = index[1];
+        int[] next = NativeCrypto.transcodeFrames(decrypt, encrypt, data, length, this);
+        if (next.length == 0) {
+            sink.write(data, 0, length, true);
+            return true;
         }
-        return (header[0] & 255) | ((header[1] & 255) << 8)
-                | ((header[2] & 255) << 16) | ((header[3] & 127) << 24);
+        index = next;
+        int pending = index[1], boundaries = index[3];
+        int start = 0;
+        if (carried > 0) {
+            if (pending == carried + length) {
+                System.arraycopy(data, 0, encryptedHeader, carried, length);
+                return false;
+            }
+            boolean invalid = boundaries > 0 && index[4] == 0;
+            sink.write(encryptedHeader, 0, carried, invalid);
+            if (invalid) start++;
+        }
+        int offset = 0;
+        for (int i = start; i < boundaries; i++) {
+            int end = index[4 + i];
+            sink.write(data, offset, end - offset, true);
+            offset = end;
+        }
+        int end = length - pending;
+        if (offset < end) sink.write(data, offset, end - offset, false);
+        if (pending != 0) System.arraycopy(data, end, encryptedHeader, 0, pending);
+        return boundaries != 0;
     }
 
     void finish(Sink sink) throws IOException {
-        if (headerSize > 0 || remaining > 0) sink.write(encryptedHeader, 0, headerSize, true);
-        headerSize = 0;
-        remaining = 0;
+        if (index[1] > 0 || index[0] > 0) sink.write(encryptedHeader, 0, index[1], true);
+        java.util.Arrays.fill(index, 0);
+        java.util.Arrays.fill(encryptedHeader, (byte) 0);
     }
 }

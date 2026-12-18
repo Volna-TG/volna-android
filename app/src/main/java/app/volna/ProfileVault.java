@@ -3,7 +3,6 @@ package app.volna;
 import android.security.keystore.KeyGenParameterSpec;
 import android.security.keystore.KeyProperties;
 import android.util.Base64;
-import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
 import java.security.KeyStore;
 import java.util.Arrays;
@@ -33,13 +32,18 @@ final class ProfileVault {
     static String seal(String profiles) throws Exception {
         Cipher cipher = Cipher.getInstance("AES/GCM/NoPadding");
         cipher.init(Cipher.ENCRYPT_MODE, key(true));
+        return encrypt(profiles, cipher);
+    }
+
+    static String encrypt(String profiles, Cipher cipher) throws Exception {
         byte[] iv = cipher.getIV();
         if (iv == null || iv.length != IV_BYTES) throw new IllegalStateException("Unexpected profile vault IV length");
         byte[] bytes = profiles.getBytes(StandardCharsets.UTF_8);
         try {
-            byte[] data = cipher.doFinal(bytes);
-            byte[] blob = ByteBuffer.allocate(IV_BYTES + data.length).put(iv).put(data).array();
-            return PREFIX + Base64.encodeToString(blob, Base64.NO_WRAP);
+            byte[] blob = new byte[IV_BYTES + cipher.getOutputSize(bytes.length)];
+            System.arraycopy(iv, 0, blob, 0, IV_BYTES);
+            int size = cipher.doFinal(bytes, 0, bytes.length, blob, IV_BYTES);
+            return PREFIX + Base64.encodeToString(blob, 0, IV_BYTES + size, Base64.NO_WRAP);
         } finally { Arrays.fill(bytes,(byte)0); }
     }
 

@@ -1,6 +1,7 @@
 package app.volna;
 
 import android.content.Context;
+import android.content.SharedPreferences;
 import android.content.pm.PackageInfo;
 import android.content.pm.PackageManager;
 import android.os.Build;
@@ -17,8 +18,38 @@ import java.security.Signature;
 import java.security.cert.CertificateFactory;
 
 final class Updates {
+    static final long CHECK_INTERVAL_MS = 12 * 60 * 60 * 1000L;
+    private static final long RETRY_MS = 15 * 60 * 1000L;
+
+    static boolean due(Context context, long now) {
+        SharedPreferences prefs = Prefs.get(context);
+        long last = prefs.getLong("update_last_check", 0);
+        if (last > 0 && now >= last && now - last < CHECK_INTERVAL_MS) return false;
+        long retry = prefs.getLong("update_retry_after", 0);
+        return retry <= now || retry - now > RETRY_MS || !site(context).equals(prefs.getString("update_retry_site", null));
+    }
+
+    static void recordCheck(Context context, String origin, boolean success, long now) {
+        if (!origin.equals(site(context))) return;
+        SharedPreferences.Editor edit = Prefs.get(context).edit();
+        if (success) {
+            edit.remove("update_retry_after").remove("update_retry_site").putLong("update_last_check", now);
+        } else {
+            edit.putString("update_retry_site", origin).putLong("update_retry_after", now + RETRY_MS);
+        }
+        edit.apply();
+    }
+
     static String site(Context context) {
-        return Prefs.get(context).getString("site_origin", Endpoints.site());
+        String saved = Prefs.get(context).getString("site_origin", "");
+        if (saved.isEmpty() || "https://auckland-sophisticated-cindy-sufficiently.trycloudflare.com".equalsIgnoreCase(saved))
+            return Endpoints.site();
+        return saved;
+    }
+
+    static boolean previewOnStableSite(Context context) {
+        return context.getResources().getBoolean(R.bool.volna_preview)
+                && !Endpoints.site().isEmpty() && Endpoints.site().equalsIgnoreCase(site(context));
     }
 
     static void changeSite(Context context, String value) throws Exception {
@@ -265,7 +296,7 @@ final class Updates {
             long length = connection.getContentLengthLong();
             if (length > limit || (expected >= 0 && length >= 0 && length != expected)) throw new IOException();
             try (InputStream in = connection.getInputStream()) {
-                byte[] bytes = new byte[32768];
+                byte[] bytes = new byte[progress == null ? 4096 : 32768];
                 long count = 0;
                 int percent = -1;
                 for (int n; (n = in.read(bytes)) != -1;) {

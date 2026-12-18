@@ -22,6 +22,7 @@ public final class LocalProxyTest {
         if (LocalProxy.growBuffer(buffer, buffer.length) != buffer) throw new AssertionError("Exceeded buffer cap");
         try (LocalProxy proxy = new LocalProxy(0, () -> { throw new AssertionError("Listener failed"); })) {
             fragmentedHandshake(proxy);
+            verifyHeaders(proxy);
             if (proxy.hasRoute()) throw new AssertionError("Listener ready before route attachment");
             int port = proxy.port();
             proxy.setRoute(client -> respond(proxy, client, 21));
@@ -82,6 +83,50 @@ public final class LocalProxyTest {
             equal(99, stream.read());
             request.reply(0);
             equal(14, answer.size());
+        }
+    }
+
+    private static void verifyHeaders(LocalProxy proxy) throws Exception {
+        java.util.UUID id = new java.util.UUID(0x0123456789abcdefL, 0xfedcba9876543210L);
+        byte[] password = "fedcba98765432100123456789abcdef".getBytes(StandardCharsets.US_ASCII);
+        byte[] domain = new byte[255];
+        java.util.Arrays.fill(domain, (byte) 'a');
+        for (byte[] target : new byte[][]{{127,0,0,1}, java.net.InetAddress.getByName("2001:db8::1").getAddress(),
+                domain, "sample.invalid".getBytes(StandardCharsets.US_ASCII)}) {
+            int type = target.length == 4 ? 1 : target.length == 16 ? 4 : 3;
+            java.io.ByteArrayOutputStream data = new java.io.ByteArrayOutputStream();
+            data.write(new byte[]{5,1,2,1,5,'v','o','l','n','a',32});
+            data.write(password);
+            data.write(new byte[]{5,1,0,(byte)type});
+            if (type == 3) data.write(target.length);
+            data.write(target);
+            data.write(new byte[]{(byte)255,(byte)254,77});
+            java.io.ByteArrayInputStream stream = new java.io.ByteArrayInputStream(data.toByteArray());
+            java.io.ByteArrayOutputStream answer = new java.io.ByteArrayOutputStream();
+            try (Socket client = new Socket() {
+                @Override public java.io.InputStream getInputStream() { return stream; }
+                @Override public OutputStream getOutputStream() { return answer; }
+            }) {
+                SocksRequest request = SocksRequest.authenticate(proxy, client, password);
+                equal(77, stream.read());
+                equal(65534, request.port);
+                String host = request.host();
+                for (int repeat = 0; repeat < 2; repeat++) {
+                    answer.reset();
+                    request.writeVlessHeader(answer, id);
+                    DataInputStream encoded = new DataInputStream(new java.io.ByteArrayInputStream(answer.toByteArray()));
+                    equal(0, encoded.readUnsignedByte());
+                    if (!new java.util.UUID(encoded.readLong(), encoded.readLong()).equals(id)) throw new AssertionError("ID changed");
+                    equal(0, encoded.readUnsignedByte());
+                    equal(1, encoded.readUnsignedByte());
+                    equal(65534, encoded.readUnsignedShort());
+                    equal(type == 1 ? 1 : type == 3 ? 2 : 3, encoded.readUnsignedByte());
+                    if (type == 3) equal(target.length, encoded.readUnsignedByte());
+                    for (byte part : target) equal(part & 255, encoded.readUnsignedByte());
+                    equal(-1, encoded.read());
+                    if (!host.equals(request.host())) throw new AssertionError("Host changed");
+                }
+            }
         }
     }
 

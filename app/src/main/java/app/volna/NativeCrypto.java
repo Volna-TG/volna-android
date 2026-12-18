@@ -23,6 +23,8 @@ public final class NativeCrypto {
         java.util.Arrays.fill(encrypted, (byte) 0);
     }
 
+    static native void copyMasked(byte[] source, int offset, byte[] target, int start, int length, int mask);
+
     private static native long createHandshake(byte[] packet, boolean reverse);
     private static native long create(byte[] key, byte[] iv);
     private static native byte[] apply(long handle, byte[] input);
@@ -30,6 +32,16 @@ public final class NativeCrypto {
     private static native byte[] transcodeNative(long decrypt, long encrypt, byte[] input);
     private static native byte[][] transcodePacketNative(long decrypt, long encrypt, byte[] input);
     private static native boolean transcodeBufferNative(long decrypt, long encrypt, byte[] data, int length, byte[] plain);
+    private static final int[] COMPLETE_FRAME = new int[0];
+    private static native int[] transcodeFramesNative(long decrypt, long encrypt, byte[] data, int length,
+            boolean abridged, int remaining, int partial, int header, int[] index, int[] complete);
+
+    static int[] transcodeFrames(Stream decrypt, Stream encrypt, byte[] data, int length, TgWebMsgSplitter frames) {
+        return withPair(decrypt, encrypt, data, length, frames, (dec, enc, bytes, n, state) ->
+                transcodeFramesNative(dec, enc, bytes, n, state.abridged, state.index[0],
+                        state.index[1], state.index[2], state.index, COMPLETE_FRAME));
+    }
+
     public static native int[] parseHandshake(byte[] raw, byte[] secret);
 
     static void transcodeBuffer(Stream decrypt, Stream encrypt, byte[] data, int length, byte[] plain) {
@@ -53,11 +65,11 @@ public final class NativeCrypto {
         return transcodeBufferNative(decrypt, encrypt, data, length, plain) ? Boolean.TRUE : null;
     }
 
-    private interface PairOperation<T> {
-        T apply(long decrypt, long encrypt, byte[] input, int length, byte[] plain);
+    private interface PairOperation<T, S> {
+        T apply(long decrypt, long encrypt, byte[] input, int length, S state);
     }
 
-    private static <T> T withPair(Stream decrypt, Stream encrypt, byte[] input, int length, byte[] plain, PairOperation<T> operation) {
+    private static <T, S> T withPair(Stream decrypt, Stream encrypt, byte[] input, int length, S state, PairOperation<T, S> operation) {
         if (decrypt == encrypt) throw new IllegalStateException("Нужны два разных потока");
 
         Stream first = decrypt.order < encrypt.order ? decrypt : encrypt;
@@ -69,7 +81,7 @@ public final class NativeCrypto {
                 long encryptHandle = encrypt.openHandle();
                 boolean complete = false;
                 try {
-                    T result = operation.apply(decryptHandle, encryptHandle, input, length, plain);
+                    T result = operation.apply(decryptHandle, encryptHandle, input, length, state);
                     if (result == null) throw new IllegalStateException("Не удалось обработать данные");
                     complete = true;
                     return result;

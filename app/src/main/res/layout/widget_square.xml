@@ -18,34 +18,19 @@
         android:paddingEnd="10dp"
         android:paddingBottom="9dp">
 
-        <LinearLayout
+        <TextView
             android:id="@+id/widget_title"
-            android:layout_width="match_parent"
+            android:layout_width="wrap_content"
             android:layout_height="wrap_content"
+            android:drawablePadding="5dp"
+            android:fontFamily="sans-serif-medium"
             android:gravity="center"
             android:importantForAccessibility="no"
-            android:orientation="horizontal">
-
-            <TextView
-                android:layout_width="wrap_content"
-                android:layout_height="wrap_content"
-                android:fontFamily="sans-serif-medium"
-                android:importantForAccessibility="no"
-                android:includeFontPadding="false"
-                android:maxLines="1"
-                android:text="@string/widget_name"
-                android:textColor="@color/widget_ink"
-                android:textSize="13sp" />
-
-            <ImageView
-                android:id="@+id/widget_snowflake"
-                android:layout_width="11dp"
-                android:layout_height="11dp"
-                android:layout_marginStart="5dp"
-                android:importantForAccessibility="no"
-                android:src="@drawable/widget_snowflake"
-                android:visibility="gone" />
-        </LinearLayout>
+            android:includeFontPadding="false"
+            android:maxLines="1"
+            android:text="@string/widget_name"
+            android:textColor="@color/widget_ink"
+            android:textSize="13sp" />
 
         <ImageView
             android:id="@+id/widget_wave"

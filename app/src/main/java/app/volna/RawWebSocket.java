@@ -1,6 +1,5 @@
 package app.volna;
 
-import java.io.FilterInputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
@@ -11,23 +10,23 @@ import java.security.SecureRandom;
 import java.util.Locale;
 import java.util.concurrent.TimeUnit;
 
-
-
 public class RawWebSocket {
 
     private static final int OP_CONT   = 0x0;
-    private static final int OP_TEXT   = 0x1;
     private static final int OP_BINARY = 0x2;
     private static final int OP_CLOSE  = 0x8;
     private static final int OP_PING   = 0x9;
     private static final int OP_PONG   = 0xA;
     private static final int MAX_MESSAGE_BYTES = 16 * 1024 * 1024;
 
-    private static final int READ_BYTES = 4096;
-    private static final int INITIAL_WRITE_BYTES = 2048;
+    private static final int READ_BYTES = 1536;
+    private static final int MAX_READ_BYTES = 8192;
+    private static final int GROW_AFTER_FULL_READS = 16;
+    private static final int INITIAL_WRITE_BYTES = 1536;
     private static final int MAX_WRITE_BYTES = 8192;
 
-    private final byte[] sendMask = new byte[4];
+    private final byte[] masks = new byte[64];
+    private int nextMask = masks.length;
     private byte[] controlPayload;
     private int frameRemaining;
     private int messageBytes;
@@ -35,6 +34,8 @@ public class RawWebSocket {
     private boolean sendingFragments;
     private boolean outputPending;
     private final InputStream in;
+    private byte[] incoming = new byte[READ_BYTES];
+    private int readAt, readEnd, fullReads;
     private final FrameOutput out;
     private final Socket socket;
     private volatile boolean closed = false;
@@ -42,12 +43,7 @@ public class RawWebSocket {
 
     RawWebSocket(Socket socket) throws IOException {
         this.socket = socket;
-        this.in = new java.io.BufferedInputStream(new FilterInputStream(socket.getInputStream()) {
-            @Override public int read(byte[] buffer, int offset, int length) throws IOException {
-                if (readDeadline != 0) socket.setSoTimeout(remainingMillis(readDeadline));
-                return in.read(buffer, offset, length);
-            }
-        }, READ_BYTES);
+        this.in = socket.getInputStream();
         this.out = new FrameOutput(socket.getOutputStream());
     }
 
@@ -68,13 +64,21 @@ public class RawWebSocket {
             throw new SocketTimeoutException("WebSocket read deadline");
     }
 
-    static RawWebSocket cloudflare80(String host, int timeout) throws Exception {
+    static RawWebSocket cloudflare80(Socket raw, String host, int timeout) throws Exception {
         long deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(timeout);
-        Socket raw = new Socket();
         try {
-            String address = Dns.resolve(host, remainingMillis(deadline));
+            String address = Dns.resolve(host, remainingMillis(deadline), raw);
             if (address == null) throw new IOException("DNS: " + host);
             raw.connect(new java.net.InetSocketAddress(address, 80), remainingMillis(deadline));
+            return upgrade(raw, host, deadline);
+        } catch (Exception e) {
+            try { raw.close(); } catch (Exception ignored) {}
+            throw e;
+        }
+    }
+
+    static RawWebSocket upgrade(Socket raw, String host, long deadline) throws Exception {
+        try {
             raw.setTcpNoDelay(true);
             raw.setKeepAlive(true);
             RawWebSocket ws = new RawWebSocket(raw);
@@ -108,7 +112,7 @@ public class RawWebSocket {
             int headerChars = 0;
             while (true) {
                 ws.enforceReadDeadline();
-                String line = readLine(ws.in);
+                String line = ws.readLine();
                 if (line == null) throw new IOException("Incomplete WebSocket upgrade");
                 if (line.isEmpty()) break;
                 headerLines++;
@@ -186,10 +190,40 @@ public class RawWebSocket {
         }
     }
 
-    private static String readLine(InputStream in) throws IOException {
+    private int receive(byte[] target, int offset, int count) throws IOException {
+        if (readDeadline != 0) socket.setSoTimeout(remainingMillis(readDeadline));
+        return in.read(target, offset, count);
+    }
+
+    private boolean fill() throws IOException {
+        if (fullReads >= GROW_AFTER_FULL_READS && incoming.length < MAX_READ_BYTES)
+            incoming = new byte[MAX_READ_BYTES];
+        int n = receive(incoming, 0, incoming.length);
+        readAt = 0;
+        readEnd = Math.max(0, n);
+        fullReads = n == incoming.length && incoming.length < MAX_READ_BYTES ? fullReads + 1 : 0;
+        return n > 0;
+    }
+
+    private int readPayload(byte[] target, int offset, int count) throws IOException {
+        if (readAt == readEnd) {
+            if (count >= incoming.length) return receive(target, offset, count);
+            if (!fill()) return -1;
+        }
+        int n = Math.min(count, readEnd - readAt);
+        System.arraycopy(incoming, readAt, target, offset, n);
+        readAt += n;
+        return n;
+    }
+
+    private int nextByte() throws IOException {
+        return readAt < readEnd || fill() ? incoming[readAt++] & 255 : -1;
+    }
+
+    private String readLine() throws IOException {
         StringBuilder sb = new StringBuilder();
         int c;
-        while ((c = in.read()) != -1) {
+        while ((c = nextByte()) != -1) {
             if (c == '\n') {
                 if (sb.length() > 0 && sb.charAt(sb.length() - 1) == '\r') sb.setLength(sb.length() - 1);
                 return sb.toString();
@@ -231,7 +265,7 @@ public class RawWebSocket {
         while (!closed) {
             enforceReadDeadline();
             if (frameRemaining > 0) {
-                int count = in.read(buffer, 0, Math.min(buffer.length, frameRemaining));
+                int count = readPayload(buffer, 0, Math.min(buffer.length, frameRemaining));
                 if (count < 0) throw new IOException("Incomplete WebSocket frame");
                 frameRemaining -= count;
                 return count;
@@ -243,7 +277,7 @@ public class RawWebSocket {
             int opcode = flags & 0x0F;
             if ((flags & 0x70) != 0 || (size & 0x80) != 0)
                 throw new IOException("Invalid WebSocket frame flags");
-            if (opcode != OP_CONT && opcode != OP_TEXT && opcode != OP_BINARY
+            if (opcode != OP_CONT && opcode != OP_BINARY
                     && opcode != OP_CLOSE && opcode != OP_PING && opcode != OP_PONG)
                 throw new IOException("Invalid WebSocket opcode");
 
@@ -273,13 +307,14 @@ public class RawWebSocket {
             receivingFragments = !last;
             if (last) messageBytes = 0;
             frameRemaining = (int) length;
+            if (length > MAX_READ_BYTES) fullReads = 0;
         }
         return -1;
     }
 
     private int readByte() throws IOException {
         enforceReadDeadline();
-        int value = in.read();
+        int value = nextByte();
         if (value < 0) throw new IOException("EOF");
         return value;
     }
@@ -288,7 +323,7 @@ public class RawWebSocket {
         if (controlPayload == null) controlPayload = new byte[125];
         for (int offset = 0; offset < length;) {
             enforceReadDeadline();
-            int count = in.read(controlPayload, offset, length - offset);
+            int count = readPayload(controlPayload, offset, length - offset);
             if (count < 0) throw new IOException("Incomplete WebSocket control frame");
             offset += count;
         }
@@ -322,23 +357,15 @@ public class RawWebSocket {
     }
 
     private void writeFrame(int opcode, boolean last, byte[] data, int start, int length) throws IOException {
-        rng.nextBytes(sendMask);
-        out.write((last ? 0x80 : 0) | opcode);
-        if (length < 126) {
-            out.write(0x80 | length);
-        } else if (length < 65536) {
-            out.write(0x80 | 126);
-            out.write(length >>> 8);
-            out.write(length);
-        } else {
-            out.write(0x80 | 127);
-            for (int shift = 56; shift >= 0; shift -= 8)
-                out.write((int) ((long) length >>> shift));
+        if (nextMask == masks.length) {
+            rng.nextBytes(masks);
+            nextMask = 0;
         }
-        out.write(sendMask);
+        int maskStart = nextMask;
+        nextMask += 4;
+        out.header((last ? 0x80 : 0) | opcode, length, masks, maskStart);
         outputPending = true;
-        out.ensurePayloadCapacity(length);
-        out.writeMasked(data, start, length, sendMask);
+        out.writeMasked(data, start, length, masks, maskStart);
     }
 
     private static final class FrameOutput extends java.io.BufferedOutputStream {
@@ -346,13 +373,33 @@ public class RawWebSocket {
             super(socket, INITIAL_WRITE_BYTES);
         }
 
-        void ensurePayloadCapacity(int length) {
-            if (buf.length < MAX_WRITE_BYTES && length > buf.length - count) {
-                buf = java.util.Arrays.copyOf(buf, MAX_WRITE_BYTES);
+        void header(int opcode, int length, byte[] masks, int maskStart) throws IOException {
+            int header = length < 126 ? 6 : length < 65536 ? 8 : 14;
+            if (buf.length < MAX_WRITE_BYTES && length > buf.length - count - header) {
+                int capacity = length <= 4096 - count - header ? 4096 : MAX_WRITE_BYTES;
+                buf = count == 0 ? new byte[capacity] : java.util.Arrays.copyOf(buf, capacity);
             }
+            if (buf.length - count < header) {
+                out.write(buf, 0, count);
+                count = 0;
+            }
+            buf[count++] = (byte) opcode;
+            if (length < 126) {
+                buf[count++] = (byte) (0x80 | length);
+            } else if (length < 65536) {
+                buf[count++] = (byte) (0x80 | 126);
+                buf[count++] = (byte) (length >>> 8);
+                buf[count++] = (byte) length;
+            } else {
+                buf[count++] = (byte) (0x80 | 127);
+                for (int shift = 56; shift >= 0; shift -= 8)
+                    buf[count++] = (byte) ((long) length >>> shift);
+            }
+            System.arraycopy(masks, maskStart, buf, count, 4);
+            count += 4;
         }
 
-        void writeMasked(byte[] data, int start, int length, byte[] mask) throws IOException {
+        void writeMasked(byte[] data, int start, int length, byte[] mask, int maskStart) throws IOException {
             for (int offset = 0; offset < length;) {
                 if (count == buf.length) {
                     out.write(buf, 0, count);
@@ -363,10 +410,17 @@ public class RawWebSocket {
                 int dest = count;
                 int source = start + offset;
                 int end = source + size;
-                byte first = mask[offset & 3];
-                byte second = mask[(offset + 1) & 3];
-                byte third = mask[(offset + 2) & 3];
-                byte fourth = mask[(offset + 3) & 3];
+                byte first = mask[maskStart + (offset & 3)];
+                byte second = mask[maskStart + ((offset + 1) & 3)];
+                byte third = mask[maskStart + ((offset + 2) & 3)];
+                byte fourth = mask[maskStart + ((offset + 3) & 3)];
+                if (size >= 512) {
+                    int word = (first & 255) | ((second & 255) << 8) | ((third & 255) << 16) | (fourth << 24);
+                    NativeCrypto.copyMasked(data, source, target, dest, size, word);
+                    count += size;
+                    offset += size;
+                    continue;
+                }
                 while (source <= end - 4) {
                     target[dest++] = (byte) (data[source++] ^ first);
                     target[dest++] = (byte) (data[source++] ^ second);
@@ -374,7 +428,7 @@ public class RawWebSocket {
                     target[dest++] = (byte) (data[source++] ^ fourth);
                 }
                 while (source < end) {
-                    target[dest++] = (byte) (data[source] ^ mask[(source - start) & 3]);
+                    target[dest++] = (byte) (data[source] ^ mask[maskStart + ((source - start) & 3)]);
                     source++;
                 }
                 count += size;

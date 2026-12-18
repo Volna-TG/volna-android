@@ -1,8 +1,12 @@
 package app.volna;
 
+import java.io.IOException;
+import java.io.InputStream;
+import java.io.OutputStream;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
 import java.security.SecureRandom;
+import java.util.function.LongSupplier;
 
 final class TelegramProbe {
     private static final SecureRandom RANDOM = new SecureRandom();
@@ -10,11 +14,33 @@ final class TelegramProbe {
 
     TelegramProbe() { RANDOM.nextBytes(nonce); }
 
-    byte[] request() {
-        ByteBuffer packet = ByteBuffer.allocate(41).order(ByteOrder.LITTLE_ENDIAN);
+    byte[] request() { return request(false); }
+
+    private byte[] request(boolean transport) {
+        ByteBuffer packet = ByteBuffer.allocate(transport ? 42 : 41).order(ByteOrder.LITTLE_ENDIAN);
+        if (transport) packet.put((byte) 0xef);
         packet.put((byte) 10).putLong(0).putLong((System.currentTimeMillis() / 1000) << 32)
                 .putInt(20).putInt(0xbe7e8ef1).put(nonce);
         return packet.array();
+    }
+
+    interface Timeout { void set(int millis) throws IOException; }
+
+    boolean check(InputStream input, OutputStream output, Timeout timeout, LongSupplier clock, int budget)
+            throws IOException {
+        long deadline = clock.getAsLong() + budget;
+        output.write(request(true));
+        Reply response = reply();
+        while (!response.complete()) {
+            long remaining = deadline - clock.getAsLong();
+            if (remaining <= 0) return false;
+            timeout.set((int) Math.min(remaining, budget));
+            int n = input.read(response.prefix, response.length, response.prefix.length - response.length);
+            if (n <= 0) return false;
+            response.length += n;
+            if (!response.validSize()) return false;
+        }
+        return clock.getAsLong() <= deadline && response.valid();
     }
 
     Reply reply() { return new Reply(); }
@@ -32,9 +58,13 @@ final class TelegramProbe {
             length += size;
         }
 
-        boolean valid() {
+        private boolean validSize() {
             int size = prefix[0] & 255;
-            return complete() && size >= 10 && size < 127 && accepts(prefix, 1);
+            return size >= 10 && size < 127;
+        }
+
+        boolean valid() {
+            return complete() && validSize() && accepts(prefix, 1);
         }
     }
 

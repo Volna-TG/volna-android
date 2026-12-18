@@ -20,7 +20,6 @@ public final class UpdateCheckJob extends JobService {
     private static final String CHANNEL = "app_updates";
     private static final int JOB_ID = 4172;
     private static final int NOTIFICATION_ID = 4173;
-    private static final long INTERVAL = 12 * 60 * 60 * 1000L;
     private final Handler main = new Handler(Looper.getMainLooper());
     private Thread worker;
 
@@ -29,14 +28,14 @@ public final class UpdateCheckJob extends JobService {
         notifications.createNotificationChannel(new NotificationChannel(
                 CHANNEL, "Обновления Волны", NotificationManager.IMPORTANCE_DEFAULT));
         JobScheduler jobs = context.getSystemService(JobScheduler.class);
-        if (Updates.site(context).isEmpty()) {
+        if (Updates.site(context).isEmpty() || Updates.previewOnStableSite(context)) {
             jobs.cancel(JOB_ID);
             return;
         }
         if (jobs.getPendingJob(JOB_ID) != null) return;
         jobs.schedule(new JobInfo.Builder(JOB_ID, new ComponentName(context, UpdateCheckJob.class))
                 .setRequiredNetworkType(JobInfo.NETWORK_TYPE_ANY)
-                .setPeriodic(INTERVAL)
+                .setPeriodic(Updates.CHECK_INTERVAL_MS)
                 .setPersisted(true)
                 .build());
     }
@@ -51,7 +50,7 @@ public final class UpdateCheckJob extends JobService {
         if (!notifications.areNotificationsEnabled() || channel == null ||
                 channel.getImportance() == NotificationManager.IMPORTANCE_NONE) return false;
         String site = Updates.site(this);
-        if (site.isEmpty()) return false;
+        if (site.isEmpty() || Updates.previewOnStableSite(this)) return false;
         worker = new Thread(() -> {
             Thread current = Thread.currentThread();
             try {
@@ -70,8 +69,10 @@ public final class UpdateCheckJob extends JobService {
         worker = null;
         try {
             if (!failed && site.equals(Updates.site(this))) {
-                if (release == null) clearNotification(this);
-                else notifyUpdate(site, release);
+                if (release == null) {
+                    Updates.recordCheck(this, site, true, System.currentTimeMillis());
+                    clearNotification(this);
+                } else notifyUpdate(site, release);
             }
         } finally {
             jobFinished(params, false);

@@ -27,25 +27,42 @@ public final class VolnaWidget extends AppWidgetProvider {
  private static final Handler MAIN = new Handler(Looper.getMainLooper());
  private static final AtomicBoolean queued = new AtomicBoolean();
  private static final SparseArray<String> rendered = new SparseArray<>();
+ private static volatile boolean noWidgets;
 
  static void refresh(Context context) {
-  if (!queued.compareAndSet(false, true)) return;
+  if (noWidgets || !queued.compareAndSet(false, true)) return;
   Context app = context.getApplicationContext();
   MAIN.post(() -> {
    queued.set(false);
+   if (noWidgets) return;
    AppWidgetManager manager = AppWidgetManager.getInstance(app);
    if (manager == null) return;
-   for (int id : manager.getAppWidgetIds(new ComponentName(app, VolnaWidget.class))) {
+   int[] ids = manager.getAppWidgetIds(new ComponentName(app, VolnaWidget.class));
+   if (ids.length == 0) {
+    noWidgets = true;
+    rendered.clear();
+    return;
+   }
+   for (int id : ids) {
     render(app, manager, id, manager.getAppWidgetOptions(id), false);
    }
   });
  }
 
+ @Override public void onEnabled(Context context) { noWidgets = false; }
+
+ @Override public void onDisabled(Context context) {
+  noWidgets = true;
+  rendered.clear();
+ }
+
  @Override public void onUpdate(Context context, AppWidgetManager manager, int[] ids) {
+  if (ids.length != 0) noWidgets = false;
   for (int id : ids) render(context, manager, id, manager.getAppWidgetOptions(id), true);
  }
 
  @Override public void onAppWidgetOptionsChanged(Context context, AppWidgetManager manager, int id, Bundle options) {
+  noWidgets = false;
   render(context, manager, id, options, true);
  }
 
@@ -111,48 +128,44 @@ public final class VolnaWidget extends AppWidgetProvider {
   }
 
   String toggleDescription = "Волна. " + stage.label + ". " + spokenAction;
-  RemoteViews compact = connectionViews(context, R.layout.widget_square, wave, status, action, toggleDescription, toggle);
-  RemoteViews compactWithTitle = connectionViews(context, R.layout.widget_square, wave, status, action, toggleDescription, toggle);
-  compact.setViewVisibility(R.id.widget_title, View.GONE);
-  compactWithTitle.setViewVisibility(R.id.widget_title, View.VISIBLE);
-  compactWithTitle.setViewVisibility(R.id.widget_snowflake, winter ? View.VISIBLE : View.GONE);
-
-  RemoteViews wide = null;
-  RemoteViews wideWithTitle = null;
-  if (responsive || widePortrait || wideLandscape) {
-   wide = connectionViews(context, R.layout.widget_wide, wave, status, action, toggleDescription, toggle);
-   wideWithTitle = connectionViews(context, R.layout.widget_wide, wave, status, action, toggleDescription, toggle);
-   PendingIntent openTelegram = PendingIntent.getActivity(context, id, new Intent(openApp).setAction(OPEN_TELEGRAM), flags);
-   boolean hasProfile = !profileLabel.isEmpty();
-   String profileText = hasProfile ? profileLabel : "Профиль не выбран";
-   String profileDescription = hasProfile ? "Профиль. " + profileLabel : profileText;
-   for (RemoteViews layout : new RemoteViews[] { wide, wideWithTitle }) {
-    layout.setTextViewText(R.id.widget_profile, profileText);
-    layout.setContentDescription(R.id.widget_profile, profileDescription);
-    layout.setOnClickPendingIntent(R.id.widget_telegram, openTelegram);
+  PendingIntent openTelegram = responsive || widePortrait || wideLandscape
+          ? PendingIntent.getActivity(context, id, new Intent(openApp).setAction(OPEN_TELEGRAM), flags) : null;
+  String profileText = profileLabel.isEmpty() ? "Профиль не выбран" : profileLabel;
+  String profileDescription = profileLabel.isEmpty() ? profileText : "Профиль. " + profileText;
+  Layout layout = (wide, title) -> {
+   RemoteViews item = connectionViews(context, wide ? R.layout.widget_wide : R.layout.widget_square,
+           wave, status, action, toggleDescription, toggle);
+   item.setViewVisibility(R.id.widget_title, title ? View.VISIBLE : View.GONE);
+   if (title) item.setTextViewCompoundDrawablesRelative(R.id.widget_title, 0, 0,
+           winter ? R.drawable.widget_snowflake : 0, 0);
+   if (wide) {
+    item.setTextViewText(R.id.widget_profile, profileText);
+    item.setContentDescription(R.id.widget_profile, profileDescription);
+    item.setOnClickPendingIntent(R.id.widget_telegram, openTelegram);
    }
-   wide.setViewVisibility(R.id.widget_title, View.GONE);
-   wideWithTitle.setViewVisibility(R.id.widget_title, View.VISIBLE);
-   wideWithTitle.setViewVisibility(R.id.widget_snowflake, winter ? View.VISIBLE : View.GONE);
-  }
+   return item;
+  };
 
   RemoteViews views;
   if (responsive) {
    Map<SizeF, RemoteViews> layouts = new LinkedHashMap<>();
-   layouts.put(new SizeF(1, 1), compact);
-   layouts.put(new SizeF(1, titleHeight), compactWithTitle);
-   layouts.put(new SizeF(wideWidth, wideHeight), wide);
-   layouts.put(new SizeF(wideWidth, wideTitleHeight), wideWithTitle);
+   layouts.put(new SizeF(1, 1), layout.create(false, false));
+   layouts.put(new SizeF(1, titleHeight), layout.create(false, true));
+   layouts.put(new SizeF(wideWidth, wideHeight), layout.create(true, false));
+   layouts.put(new SizeF(wideWidth, wideTitleHeight), layout.create(true, true));
    views = new RemoteViews(layouts);
   } else {
-
-   RemoteViews portrait = titlePortrait ? (widePortrait ? wideWithTitle : compactWithTitle) : (widePortrait ? wide : compact);
-   RemoteViews landscape = titleLandscape ? (wideLandscape ? wideWithTitle : compactWithTitle) : (wideLandscape ? wide : compact);
-   views = portrait == landscape ? portrait : new RemoteViews(landscape, portrait);
+   RemoteViews portrait = layout.create(widePortrait, titlePortrait);
+   views = titlePortrait == titleLandscape && widePortrait == wideLandscape ? portrait
+           : new RemoteViews(layout.create(wideLandscape, titleLandscape), portrait);
   }
 
   manager.updateAppWidget(id, views);
   rendered.put(id, state);
+ }
+
+ private interface Layout {
+  RemoteViews create(boolean wide, boolean title);
  }
 
  private static RemoteViews connectionViews(Context context, int layout, int wave, String status, String action,

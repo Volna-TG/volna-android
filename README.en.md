@@ -1,5 +1,5 @@
 <p align="center"><img src="docs/assets/wave.svg" width="100%" alt="Volna — a local proxy for Telegram on Android"></p>
-<p align="center"><img src="docs/assets/version.svg" alt="2.7.10"> <img src="docs/assets/platform.svg" alt="Android 8+"> <img src="docs/assets/license.svg" alt="MIT"> <img src="docs/assets/build.svg" alt="Gradle"></p>
+<p align="center"><img src="docs/assets/version.svg" alt="2.7.13"> <img src="docs/assets/platform.svg" alt="Android 8+"> <img src="docs/assets/license.svg" alt="MIT"> <img src="docs/assets/build.svg" alt="Gradle"></p>
 
 If you are using 2.7.7, install this APK manually once. The new Volna app installs alongside the old one and receives future releases through Check for updates.
 <p align="center"><a href="../../releases/latest">Download APK</a> · <a href="README.md">Русский</a> · <a href="https://t.me/TgUnlock2026">Project channel</a></p>
@@ -9,18 +9,22 @@ Volna runs a proxy on your phone. Choose a route, tap **Connect**, then **Open T
 | Route | Transport |
 | --- | --- |
 | Standard | Local SOCKS5 → MTProto over WebSocket through Cloudflare on port 80. Telegram's MTProto encryption remains active. This hop has no additional TLS layer. |
-| Profiles | Authenticated local SOCKS5 → Xray. VLESS Reality supports TCP, XHTTP and gRPC. Hysteria 2 uses QUIC. |
+| Profiles | Authenticated local SOCKS5 → Xray. VLESS Reality supports TCP, XHTTP and gRPC. VLESS over WebSocket uses TLS. Hysteria 2 uses QUIC. |
 | Direct over VPN | When enabled, new connections use the VPN assigned to Volna. The local listener keeps its address. Existing streams keep their original route while it is reachable. |
 
 ### Subscriptions and updates
 
 Paste one profile URI per line or an HTTPS subscription URL under **Profile → Add profile**. Plain text and Base64 lists are supported. Refresh or delete a subscription from profile management. Private imports are encrypted with an Android Keystore key.
 
+Import errors stay on screen. Tap **OK** to return to the original input. For partially accepted lists, use **Edit** to fix the first rejected line. Keep subscription URLs and passwords private.
+
 The official APK includes an offline starter catalog. Foreground checks fetch signed revisions from the project website. Invalid or stale revisions leave the last accepted catalog in place. You can refresh manually or change the website address in Settings.
 
 App updates use a patch if one matches the installed APK. Otherwise, the app downloads the full APK from the same website. Before opening the Android installer, the app verifies the manifest signature, hashes, package identity, and signing certificate. When notifications are enabled, Android also checks for updates in the background. Tap the notification to open the update screen.
 
 ### Home screen widget and fallback
+
+The fallback picker lists every profile. Lists with more than 16 rows include a search field. The primary profile is labelled and disabled. If you make the fallback your primary, choose a new fallback.
 
 The fallback stays online while Volna tests the primary route. The first check is scheduled after five minutes, with later checks spaced up to twenty minutes apart. Volna switches back after Telegram replies on the primary route. Enable **Cycle through profiles** to try other saved profiles if the configured fallback fails. A manual port change is available in **Settings → Proxy port**.
 
@@ -31,9 +35,9 @@ Restore the previous catalog in Updates or restore a subscription from its profi
 
 ### On screen
 
-| Light | Dark |
+| Home · light | Settings · dark |
 | :---: | :---: |
-| <img src="docs/assets/screen-light.png" width="220" alt="Android 8 home screen in light mode"> | <img src="docs/assets/Screenshot_20261121_203533.jpg" width="220" alt="Home screen in dark mode"> |
+| <img src="docs/assets/screen-light.png" width="220" alt="Home screen in light mode"> | <img src="docs/assets/settings-dark.png" width="220" alt="Settings in dark mode"> |
 
 <details><summary>Connect, switch routes, change themes and open the wave scene</summary>
 
@@ -58,7 +62,7 @@ bash scripts/build-xray-armv7.sh
 ./gradlew assembleDebug
 ```
 
-Find the APK in `app/build/outputs/apk/debug/`. Both Xray downloads are pinned by SHA-256. Manual imports work in a self-signed build. Standard requires a deployment route file. Its update feed and online catalog must use its own signing identity. [Release packaging](docs/RELEASE.md)
+Find the APK in `app/build/outputs/apk/debug/`. Both Xray downloads are pinned by SHA-256. Manual imports work in a self-signed build. This repository includes the route file for Standard and three public German VLESS profiles. Its update feed and online catalog must use its own signing identity. [Release packaging](docs/RELEASE.md)
 
 ```text
 Kotlin views → Java foreground service ← Android default network

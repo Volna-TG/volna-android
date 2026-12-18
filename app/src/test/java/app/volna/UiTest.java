@@ -246,6 +246,106 @@ public class UiTest {
         assertNull(org.robolectric.util.ReflectionHelpers.getField(activity, "winterSnow"));
     }
 
+    @Test public void settingsCardHasOneContinuousBorder() {
+        View home = launch(true, false);
+        tap(home, "Настройки");
+        ViewGroup row = (ViewGroup) find(home, "Запуск при открытии").getParent().getParent();
+        ViewGroup card = (ViewGroup) row.getParent();
+        int separator = card.getChildAt(1).getTop();
+        assertTrue(separator > 0);
+        Bitmap pixels = Bitmap.createBitmap(card.getWidth(), card.getHeight(), Bitmap.Config.ARGB_8888);
+        try {
+            card.draw(new Canvas(pixels));
+            for (int x : new int[]{0, 3, card.getWidth() - 4, card.getWidth() - 1}) {
+                int expected = pixels.getPixel(x, separator);
+                for (int y = separator - 22; y <= separator + 22; y++) {
+                    assertEquals("Edge at " + x + ", " + y, expected, pixels.getPixel(x, y));
+                }
+            }
+        } finally {
+            pixels.recycle();
+        }
+        assertTrue(row.createAccessibilityNodeInfo().isCheckable());
+        assertFalse(row.createAccessibilityNodeInfo().isChecked());
+        tap(home, "Запуск при открытии");
+        assertTrue(row.createAccessibilityNodeInfo().isChecked());
+        assertTrue(Prefs.get(activity).getBoolean("open_start", false));
+        descendant(row, android.widget.Switch.class).performClick();
+        assertFalse(row.createAccessibilityNodeInfo().isChecked());
+        assertFalse(Prefs.get(activity).getBoolean("open_start", true));
+    }
+
+    @Test public void scrollIsRememberedAcrossPagesAndRecreation() {
+        View home = launch(false, false);
+        View settings = home.findViewById(R.id.tab_settings);
+        View connection = home.findViewById(R.id.tab_connection);
+        settings.performClick();
+        idle();
+        android.widget.ScrollView scroll = org.robolectric.util.ReflectionHelpers.getField(activity, "pageScroll");
+        int offset = find(home, "Работа в фоне").getTop() - 10;
+        scroll.scrollTo(0, offset);
+        assertTrue(offset > 0);
+        assertEquals(offset, scroll.getScrollY());
+        connection.performClick();
+        idle();
+        assertEquals(0, ((android.widget.ScrollView) org.robolectric.util.ReflectionHelpers.getField(activity, "pageScroll")).getScrollY());
+        assertSame(settings, home.findViewById(R.id.tab_settings));
+        settings.performClick();
+        idle();
+        scroll = org.robolectric.util.ReflectionHelpers.getField(activity, "pageScroll");
+        assertEquals(offset, scroll.getScrollY());
+        android.os.Bundle saved = new android.os.Bundle();
+        org.robolectric.util.ReflectionHelpers.callInstanceMethod(activity, "onSaveInstanceState",
+            org.robolectric.util.ReflectionHelpers.ClassParameter.from(android.os.Bundle.class, saved));
+        activity = Robolectric.buildActivity(MainActivity.class).setup(saved).get();
+        idle();
+        scroll = org.robolectric.util.ReflectionHelpers.getField(activity, "pageScroll");
+        assertEquals(offset, scroll.getScrollY());
+        assertTrue(activity.findViewById(R.id.tab_settings).isSelected());
+    }
+
+    @Test public void reversalReusesPagesWithoutJumpOrDuplicateTabs() throws Exception {
+        View home = launch(true, true);
+        View settings = home.findViewById(R.id.tab_settings);
+        View connection = home.findViewById(R.id.tab_connection);
+        ViewGroup deck = org.robolectric.util.ReflectionHelpers.getField(activity, "deck");
+        View original = deck.getChildAt(0);
+        assertTrue(deck.getWidth() > 0);
+        assertTrue(android.animation.ValueAnimator.areAnimatorsEnabled());
+        assertTrue(settings.performClick());
+        assertEquals(2, deck.getChildCount());
+        deck.measure(View.MeasureSpec.makeMeasureSpec(deck.getWidth(), View.MeasureSpec.EXACTLY),
+                View.MeasureSpec.makeMeasureSpec(deck.getHeight(), View.MeasureSpec.EXACTLY));
+        deck.layout(deck.getLeft(), deck.getTop(), deck.getRight(), deck.getBottom());
+        View target = deck.getChildAt(1);
+        for (int i = 0; i < 9; i++) {
+            android.animation.ValueAnimator anim = org.robolectric.util.ReflectionHelpers.getField(deck, "slide");
+            assertNotNull(anim);
+            anim.setCurrentFraction(0.27f);
+            float x = original.getTranslationX();
+            assertTrue(x < 0 && x > -deck.getWidth());
+            assertEquals(deck.getWidth() + x, target.getTranslationX(), 0.1f);
+            if (i == 0) capture(home, "transition");
+            assertTrue((i % 2 == 0 ? connection : settings).performClick());
+            assertEquals(x, original.getTranslationX(), 0.1f);
+            assertEquals(2, deck.getChildCount());
+            assertSame(original, deck.getChildAt(0));
+            assertSame(target, deck.getChildAt(1));
+        }
+        shadowOf(Looper.getMainLooper()).idleFor(java.time.Duration.ofMillis(500));
+        assertEquals(1, deck.getChildCount());
+        assertSame(original, deck.getChildAt(0));
+        assertEquals(0f, original.getTranslationX(), 0f);
+        assertTrue(connection.isSelected());
+        assertFalse(settings.isSelected());
+        assertNull(org.robolectric.util.ReflectionHelpers.getField(deck, "slide"));
+        assertTrue(settings.performClick());
+        shadowOf(Looper.getMainLooper()).idleFor(java.time.Duration.ofMillis(500));
+        assertEquals(1, deck.getChildCount());
+        assertNull(home.findViewById(R.id.proxy_toggle));
+        assertNull(org.robolectric.util.ReflectionHelpers.getField(activity, "powerIcon"));
+    }
+
     @Test public void repeatedNavigationKeepsOnePage() {
         View home = launch(true, false);
         ViewGroup screen = org.robolectric.util.ReflectionHelpers.getField(activity, "screen");
@@ -258,23 +358,445 @@ public class UiTest {
         }
     }
 
+    private static <T extends View> T descendant(View view, Class<T> type) {
+        if (type.isInstance(view)) return type.cast(view);
+        if (view instanceof ViewGroup) {
+            ViewGroup group = (ViewGroup) view;
+            for (int i = 0; i < group.getChildCount(); i++) {
+                T child = descendant(group.getChildAt(i), type);
+                if (child != null) return child;
+            }
+        }
+        return null;
+    }
+
+    private static void waitForDialog(String label) throws Exception {
+        for (int i = 0; i < 250; i++) {
+            idle();
+            Dialog current = ShadowDialog.getLatestDialog();
+            if (current != null && current.isShowing() && find(dialog(), label) != null) return;
+            Thread.sleep(8);
+        }
+        fail("Missing dialog " + label);
+    }
+
+    private static final String VLESS = "vless://f31e876f-cfd7-4885-98cd-4aebfc2a40ac@private.invalid:443?";
+    private static final String REALITY = "security=reality&pbk=CQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA&";
+
+    @Test public void profileErrorsAreSpecificAndDoNotEchoSecrets() throws Exception {
+        String[][] cases = {
+            {VLESS + "security=reality&pbk=secret", "pbk"},
+            {VLESS + REALITY + "sid=abc", "sid"},
+            {VLESS + "type=grpc&" + REALITY, "serviceName"},
+            {VLESS + "type=grpc&serviceName=t&mode=wrong&" + REALITY, "mode"},
+            {VLESS + "type=grpc&serviceName=t&authority=%0D&" + REALITY, "authority"},
+            {VLESS + "type=xhttp&mode=wrong&" + REALITY, "mode"},
+            {VLESS + "type=ws&security=tls&path=abc", "path"},
+            {VLESS + "type=ws&security=tls&alpn=h2", "alpn"},
+            {VLESS + "type=ws&security=tls&allowInsecure=1", "сертификата"},
+            {VLESS + "type=ws&security=tls&flow=wrong", "flow"},
+            {VLESS + "type=tcp&security=tls", "Reality"},
+            {VLESS + "type=ws&security=none", "TLS"},
+            {VLESS + "type=kcp&security=reality", "type"},
+            {VLESS + "security=reality&encryption=wrong", "encryption"},
+            {"vless://secret@private.invalid:443?security=tls&type=ws", "UUID"},
+            {"vless://secret@private.invalid:70000", "порт"},
+            {"hy2://secret@private.invalid?insecure=1", "отпечаток"},
+            {"hy2://secret@private.invalid?fake=true", "неподдерживаемый"},
+            {"ss://secret@private.invalid", "не поддерживается"}
+        };
+        for (String[] c : cases) {
+            ProfileProblem problem = assertThrows(ProfileProblem.class, () -> Profiles.parse(c[0]));
+            String message = ProfileProblem.describe(problem);
+            assertTrue(c[1] + " not found in " + message, message.contains(c[1]));
+            assertFalse(message.contains("secret"));
+            assertFalse(message.contains("private.invalid"));
+            assertFalse(message.contains("f31e876f"));
+            assertFalse(message.contains("CQAAAA"));
+        }
+        assertFalse(ProfileProblem.describe(new IllegalArgumentException("secret")).contains("secret"));
+        assertTrue(ProfileProblem.describe(new java.net.SocketTimeoutException()).contains("вовремя"));
+        assertThrows(ProfileProblem.class, () -> Profiles.importInput(RuntimeEnvironment.getApplication(), "https://a.invalid\nhttps://b.invalid"));
+    }
+
+    @Test public void mixedListReportsOnlyRejectedLinesAndKeepsLabels() throws Exception {
+        String valid = VLESS + "type=WS&security=TLS&path=%2Fa#Мой профиль";
+        String mixed = "\uFEFF# comment\n" + valid + "\r\n" + VLESS + "security=reality\n" + valid + "\nhy2://pass@private.invalid#Hi%20there\nbad";
+        Profiles.Parsed result = Profiles.parse(mixed);
+        assertEquals(2, result.titles.size());
+        assertEquals("Мой профиль", result.titles.get(valid));
+        assertEquals("Hi there", new java.util.ArrayList<>(result.titles.values()).get(1));
+        assertEquals(2, result.skipped);
+        assertTrue(result.firstProblem.startsWith("Строка 3."));
+        assertTrue(result.firstProblem.contains("pbk"));
+        String encoded = android.util.Base64.encodeToString(mixed.getBytes(java.nio.charset.StandardCharsets.UTF_8), android.util.Base64.NO_WRAP);
+        Profiles.Parsed decoded = Profiles.parse(encoded);
+        assertEquals(result.titles, decoded.titles);
+        assertEquals(-1, decoded.editOffset);
+        assertEquals("/a", ProxyProfile.parse(valid).outbound().getJSONObject("streamSettings")
+                .getJSONObject("wsSettings").getString("path"));
+    }
+
+    @Test public void problemOffsetsReferToOriginalTextIncludingBlankAndCrLines() throws Exception {
+        String valid = VLESS + REALITY + "type=tcp";
+        String invalid = VLESS + REALITY + "type=grpc";
+        String head = "  \r\n\n\uFEFF# comment\r  ";
+        ProfileProblem problem = assertThrows(ProfileProblem.class, () -> Profiles.parse(head + invalid));
+        assertEquals(head.length(), problem.editOffset);
+        assertTrue(problem.getMessage().startsWith("Строка 4."));
+        String mixed = head + valid + "\r\n\r  " + invalid;
+        Profiles.Parsed result = Profiles.parse(mixed);
+        assertEquals(mixed.indexOf(invalid), result.editOffset);
+        assertTrue(result.firstProblem.startsWith("Строка 6."));
+        assertEquals(1, result.skipped);
+        assertTrue(result.titles.containsKey(valid));
+        String encoded = android.util.Base64.encodeToString(invalid.getBytes(java.nio.charset.StandardCharsets.UTF_8),
+                android.util.Base64.NO_WRAP);
+        assertEquals(-1, assertThrows(ProfileProblem.class, () -> Profiles.parse("\uFEFF" + encoded)).editOffset);
+        assertThrows(ProfileProblem.class, () -> Profiles.importInput(RuntimeEnvironment.getApplication(),
+                "https://a.invalid\rhttps://b.invalid"));
+    }
+
+    @Test @Config(qualifiers = "ru-w320dp-h480dp-port-mdpi")
+    public void importErrorStaysReadableAndRestoresDraft() throws Exception {
+        View home = launch(true, false);
+        tap(home, "Настройки");
+        tap(home, "Профиль");
+        tap(dialog(), "Добавить профиль");
+        tap(dialog(), "Импортировать");
+        assertNotNull(find(dialog(), "Вставьте ссылку на профиль или HTTPS-подписку."));
+        tap(dialog(), "ОК");
+        String draft = "\n\n# test\n  " + VLESS + REALITY + "type=grpc";
+        android.widget.EditText field = descendant(dialog(), android.widget.EditText.class);
+        assertFalse(field.isSaveEnabled());
+        field.setText(draft);
+        tap(dialog(), "Импортировать");
+        waitForDialog("Не удалось импортировать");
+        String reason = assertThrows(ProfileProblem.class, () -> Profiles.parse(draft)).getMessage();
+        TextView message = (TextView) find(dialog(), reason);
+        assertNotNull(message);
+        assertNotNull(descendant(dialog(), android.widget.ScrollView.class));
+        assertTrue(message.getLineCount() > 1);
+        assertEquals(0, message.getLayout().getEllipsisCount(message.getLineCount() - 1));
+        assertTrue(find(dialog(), "ОК").getGlobalVisibleRect(new android.graphics.Rect()));
+        capture(dialog(), "import-problem");
+        shadowOf(Looper.getMainLooper()).idleFor(java.time.Duration.ofSeconds(30));
+        assertSame(message, find(dialog(), reason));
+        tap(dialog(), "ОК");
+        android.widget.EditText restored = descendant(dialog(), android.widget.EditText.class);
+        assertEquals(draft, restored.getText().toString());
+        assertEquals(draft.indexOf(VLESS), restored.getSelectionStart());
+    }
+
+    @Test @Config(qualifiers = "ru-w640dp-h320dp-land-mdpi")
+    public void partialImportCanBeCorrectedInLandscape() throws Exception {
+        RuntimeEnvironment.setFontScale(1.6f);
+        View home = launch(true, false);
+        seedProfiles(2);
+        tap(home, "Настройки");
+        tap(home, "Профиль");
+        tap(dialog(), "Добавить профиль");
+        String text = VLESS + REALITY + "type=tcp#Швейцария\n" + VLESS + REALITY + "type=grpc";
+        android.widget.EditText edit = descendant(dialog(), android.widget.EditText.class);
+        assertTrue(edit.getHeight() >= 48);
+        edit.setText(text);
+        tap(dialog(), "Импортировать");
+        waitForDialog("Часть ссылок пропущена");
+        capture(dialog(), "import-mixed-large");
+        android.widget.ScrollView scroll = descendant(dialog(), android.widget.ScrollView.class);
+        assertNotNull(scroll);
+        assertTrue("No space for the error", scroll.getHeight() >= 48);
+        android.graphics.Rect visible = new android.graphics.Rect();
+        View fix = find(dialog(), "Исправить");
+        assertTrue(fix.getGlobalVisibleRect(visible));
+        assertEquals(fix.getHeight(), visible.height());
+        assertTrue(find(dialog(), "ОК").getGlobalVisibleRect(visible));
+        assertEquals("custom-0", Profiles.selected(activity).id);
+        tap(dialog(), "Исправить");
+        android.widget.EditText restored = descendant(dialog(), android.widget.EditText.class);
+        assertEquals(text, restored.getText().toString());
+        assertEquals(text.lastIndexOf(VLESS), restored.getSelectionStart());
+    }
+
+    private void seedProfiles(int count) throws Exception {
+        org.json.JSONArray profiles = new org.json.JSONArray();
+        for (int i = 0; i < count; i++) {
+            profiles.put(new org.json.JSONObject().put("id", "custom-" + i).put("source", "")
+                    .put("link", VLESS + REALITY + "type=tcp#" + (i == 0 ? "Швейцария" : i == 1 ? "Финляндия" : "Профиль%20" + i)));
+        }
+        Prefs.get(activity).edit().putString("profiles_v1", profiles.toString()).putString("profile_id", "custom-0").commit();
+    }
+
+    @Test public void backupListShowsPrimaryButBlocksSelection() throws Exception {
+        View home = launch(true, false);
+        String[] oldBases = org.robolectric.util.ReflectionHelpers.getStaticField(Endpoints.class, "bases");
+        Object oldCatalog = org.robolectric.util.ReflectionHelpers.getStaticField(ProfileCatalog.class, "current");
+        try {
+            verifyBackupList(home);
+        } finally {
+            org.robolectric.util.ReflectionHelpers.setStaticField(Endpoints.class, "bases", oldBases);
+            org.robolectric.util.ReflectionHelpers.setStaticField(ProfileCatalog.class, "current", oldCatalog);
+        }
+    }
+
+    private void verifyBackupList(View home) throws Exception {
+        org.robolectric.util.ReflectionHelpers.setStaticField(Endpoints.class, "bases", new String[]{"test.invalid"});
+        org.robolectric.util.ReflectionHelpers.setStaticField(ProfileCatalog.class, "current", java.util.Arrays.asList(
+            Profiles.bundled("de1", "Германия · TCP", VLESS + REALITY),
+            Profiles.bundled("de2", "Германия · gRPC", VLESS + REALITY + "type=grpc&serviceName=t"),
+            Profiles.bundled("de3", "Германия · XHTTP", VLESS + REALITY + "type=xhttp")));
+        seedProfiles(2);
+        tap(home, "Настройки");
+        assertTrue(Profiles.select(activity, Profiles.STANDARD));
+        for (String id : new String[]{Profiles.STANDARD, "bundled-de3", "custom-0", "custom-1"}) {
+            assertTrue(Profiles.select(activity, id));
+            tap(home, "Запасной профиль");
+            android.widget.ListView list = descendant(dialog(), android.widget.ListView.class);
+            assertNotNull(list);
+            assertEquals(7, list.getCount());
+            assertNull(descendant(dialog(), android.widget.EditText.class));
+            java.util.List<Profiles.Entry> profiles = Profiles.list(activity);
+            assertEquals("Выключен", list.getAdapter().getItem(0));
+            for (int i = 0; i < profiles.size(); i++) {
+                Profiles.Entry entry = profiles.get(i);
+                assertEquals(entry.name, list.getAdapter().getItem(i + 1));
+                assertEquals(!entry.id.equals(id), list.getAdapter().isEnabled(i + 1));
+            }
+            assertNotNull(find(dialog(), "Основной · нельзя выбрать запасным"));
+            assertFalse(Profiles.setBackup(activity, id));
+            int locked = 1;
+            while (locked < list.getCount() && list.getAdapter().isEnabled(locked)) locked++;
+            assertTrue(locked < list.getCount());
+            Dialog opened = ShadowDialog.getLatestDialog();
+            list.performItemClick(list.getAdapter().getView(locked, null, list), locked, locked);
+            idle();
+            assertTrue(opened.isShowing());
+            assertNull(Profiles.backup(activity));
+            if (id.equals(Profiles.STANDARD)) capture(dialog(), "backup-six");
+            tap(dialog(), "Закрыть диалог");
+        }
+        assertTrue(Profiles.setBackup(activity, "custom-0"));
+        assertTrue(Profiles.select(activity, "custom-0"));
+        assertNull(Profiles.backup(activity));
+        assertFalse(Prefs.get(activity).contains(Profiles.BACKUP_ID));
+    }
+
+    @Test @Config(qualifiers = "ru-w320dp-h480dp-port-mdpi")
+    public void backupListReusesRowsAndReachesLastProfile() throws Exception {
+        View home = launch(false, false);
+        seedProfiles(256);
+        tap(home, "Настройки");
+        tap(home, "Запасной профиль");
+        android.widget.ListView list = descendant(dialog(), android.widget.ListView.class);
+        int last = list.getCount() - 1;
+        assertTrue(last >= 256);
+        assertTrue(list.isVerticalScrollBarEnabled());
+        assertTrue(list.getChildCount() > 0 && list.getChildCount() < 15);
+        assertTrue(list.canScrollVertically(1));
+        list.setSelection(last);
+        idle();
+        assertEquals(last, list.getLastVisiblePosition());
+        assertNotNull(find(dialog(), "Профиль 255"));
+        capture(dialog(), "backup-end");
+        assertTrue(list.performItemClick(list.getChildAt(last - list.getFirstVisiblePosition()), last, last));
+        idle();
+        assertEquals("custom-255", Profiles.backup(activity).id);
+        assertNotNull(find(home, "Профиль 255"));
+    }
+
+    @Test public void searchKeepsOriginalIdsAndBlocksThePrimary() throws Exception {
+        View home = launch(true, false);
+        seedProfiles(64);
+        tap(home, "Настройки");
+        tap(home, "Запасной профиль");
+        android.widget.ListView list = descendant(dialog(), android.widget.ListView.class);
+        android.widget.EditText search = descendant(dialog(), android.widget.EditText.class);
+        int total = Profiles.list(activity).size() + 1;
+        assertEquals(total, list.getCount());
+        assertTrue(total >= 65);
+        assertEquals("Найти профиль", search.getHint().toString());
+        assertFalse(search.isSaveEnabled());
+        int searchHeight = search.getHeight();
+        assertTrue("Empty search needs a full touch target", searchHeight >= 48);
+        search.setText("   швейЦ  ");
+        idle();
+        assertEquals(searchHeight, search.getHeight());
+        assertEquals(1, list.getCount());
+        assertEquals("Швейцария", list.getAdapter().getItem(0));
+        assertFalse(list.getAdapter().isEnabled(0));
+        list.performItemClick(list.getChildAt(0), 0, list.getItemIdAtPosition(0));
+        idle();
+        assertNull(Profiles.backup(activity));
+        assertTrue(ShadowDialog.getLatestDialog().isShowing());
+        search.setText("не существует");
+        idle();
+        assertNotNull(find(dialog(), "Профили не найдены"));
+        assertFalse(list.getAdapter().isEnabled(0));
+        tap(dialog(), "Очистить поиск");
+        assertEquals(searchHeight, search.getHeight());
+        assertEquals(total, list.getCount());
+        search.setText("ПРОФИЛЬ 6");
+        idle();
+        assertEquals(5, list.getCount());
+        assertEquals("Профиль 63", list.getAdapter().getItem(4));
+        assertEquals(total - 1, list.getItemIdAtPosition(4));
+        capture(dialog(), "backup-search");
+        list.performItemClick(list.getChildAt(4), 4, list.getItemIdAtPosition(4));
+        idle();
+        assertEquals("custom-63", Profiles.backup(activity).id);
+        assertEquals("custom-0", Profiles.selected(activity).id);
+        tap(home, "Запасной профиль");
+        list = descendant(dialog(), android.widget.ListView.class);
+        assertEquals(total - 1, list.getLastVisiblePosition());
+        assertNotNull(find(dialog(), "Профиль 63"));
+    }
+
+    @Test @Config(qualifiers = "ru-w640dp-h320dp-land-mdpi")
+    public void searchAndActionsLeaveSpaceForProfilesInLandscape() throws Exception {
+        RuntimeEnvironment.setFontScale(1.6f);
+        View home = launch(false, false);
+        seedProfiles(40);
+        tap(home, "Настройки");
+        tap(home, "Профиль");
+        android.widget.EditText field = descendant(dialog(), android.widget.EditText.class);
+        field.setText("  фИНл ");
+        idle();
+        capture(dialog(), "route-search-landscape");
+        android.widget.ListView list = descendant(dialog(), android.widget.ListView.class);
+        assertTrue("No space for profiles", list.getHeight() >= 48);
+        assertEquals(1, list.getCount());
+        android.graphics.Rect visible = new android.graphics.Rect();
+        for (String action : new String[]{"Добавить профиль", "Управление профилями"}) {
+            View button = find(dialog(), action);
+            assertTrue(button.getGlobalVisibleRect(visible));
+            assertEquals(button.getHeight(), visible.height());
+        }
+        assertTrue(find(dialog(), "Управление профилями").getLeft() - find(dialog(), "Добавить профиль").getRight() >= 8);
+        list.performItemClick(list.getChildAt(0), 0, list.getItemIdAtPosition(0));
+        idle();
+        assertEquals("custom-1", Profiles.selected(activity).id);
+    }
+
     @Test public void repeatedSubscriptionLinesPreserveOrderAndLimit() throws Exception {
-        java.lang.reflect.Method parse = Profiles.class.getDeclaredMethod("parse", String.class);
-        parse.setAccessible(true);
         StringBuilder text = new StringBuilder();
         for (int i = 0; i < 10000; i++) {
             text.append("hy2://test@host").append(i % 256).append(".invalid:443\r\n\n");
         }
-        java.util.Set<?> result = (java.util.Set<?>) parse.invoke(null, text.toString());
+        java.util.Set<?> result = Profiles.parse(text.toString()).titles.keySet();
         assertEquals(256, result.size());
         assertEquals("hy2://test@host0.invalid:443", result.iterator().next());
         text.append("hy2://test@extra.invalid:443");
-        try {
-            parse.invoke(null, text.toString());
-            fail("Profile limit ignored");
-        } catch (java.lang.reflect.InvocationTargetException failure) {
-            assertTrue(failure.getCause() instanceof IllegalArgumentException);
+        assertThrows(ProfileProblem.class, () -> Profiles.parse(text.toString()));
+    }
+
+    @Test public void widgetLayoutsKeepStatusWaveAndTelegramVisible() throws Exception {
+        Context app = RuntimeEnvironment.getApplication();
+        for (boolean wide : new boolean[]{true, false}) {
+            android.widget.RemoteViews remote = new android.widget.RemoteViews(app.getPackageName(),
+                    wide ? R.layout.widget_wide : R.layout.widget_square);
+            remote.setTextViewCompoundDrawablesRelative(R.id.widget_title, 0, 0, R.drawable.widget_snowflake, 0);
+            remote.setTextViewText(R.id.widget_action, "Отключить");
+            if (wide) remote.setTextViewText(R.id.widget_profile, "Германия · TCP");
+            android.widget.FrameLayout host = new android.widget.FrameLayout(app);
+            View widget = remote.apply(app, host);
+            for (boolean action : new boolean[]{true, false}) {
+                remote.setTextViewText(R.id.widget_status, (action ? ConnectionStage.IDLE : ConnectionStage.OFF).widgetLabel);
+                remote.setImageViewResource(R.id.widget_wave, action ? R.drawable.widget_wave_ready : R.drawable.widget_wave_off);
+                remote.setViewVisibility(R.id.widget_action, action ? View.VISIBLE : View.GONE);
+                remote.reapply(app, widget);
+                int width = wide ? 260 : 124;
+                int height = 124;
+                widget.measure(View.MeasureSpec.makeMeasureSpec(width, View.MeasureSpec.EXACTLY),
+                        View.MeasureSpec.makeMeasureSpec(height, View.MeasureSpec.EXACTLY));
+                widget.layout(0, 0, width, height);
+                TextView title = widget.findViewById(R.id.widget_title);
+                assertNotNull(title.getCompoundDrawablesRelative()[2]);
+                View wave = widget.findViewById(R.id.widget_wave);
+                View status = widget.findViewById(R.id.widget_status);
+                assertTrue(wave.getWidth() > 0 && wave.getHeight() >= 24);
+                assertTrue(wave.getBottom() <= status.getTop());
+                assertTrue(status.getHeight() >= 10);
+                if (action) assertTrue(status.getBottom() <= widget.findViewById(R.id.widget_action).getTop());
+                if (wide) {
+                    View button = widget.findViewById(R.id.widget_telegram);
+                    assertTrue(button.getHeight() >= 48);
+                    assertTrue(button.getBottom() <= ((View) button.getParent()).getHeight());
+                }
+                capture(widget, "widget-" + (wide ? "wide" : "compact") + (action ? "-on" : "-off"));
+            }
         }
+    }
+
+    @Test public void noWidgetSkipsUpdatesUntilProviderIsEnabled() {
+        Context app = RuntimeEnvironment.getApplication();
+        VolnaWidget widget = new VolnaWidget();
+        java.util.concurrent.atomic.AtomicBoolean queued = org.robolectric.util.ReflectionHelpers
+                .getStaticField(VolnaWidget.class, "queued");
+        idle();
+        widget.onDisabled(app);
+        try {
+            for (int i = 0; i < 1000; i++) VolnaWidget.refresh(app);
+            assertFalse(queued.get());
+            widget.onEnabled(app);
+            VolnaWidget.refresh(app);
+            assertTrue(queued.get());
+            idle();
+            assertFalse(queued.get());
+            VolnaWidget.refresh(app);
+            assertFalse(queued.get());
+        } finally {
+            widget.onEnabled(app);
+            idle();
+        }
+    }
+
+    @Test public void restartBurstAppliesOnlyTheLatestRequestAndStopStaysStopped() throws Exception {
+        Context app = RuntimeEnvironment.getApplication();
+        Prefs.get(app).edit().clear().commit();
+        String[] oldBases = org.robolectric.util.ReflectionHelpers.getStaticField(Endpoints.class, "bases");
+        Object oldCatalog = org.robolectric.util.ReflectionHelpers.getStaticField(ProfileCatalog.class, "current");
+        org.robolectric.util.ReflectionHelpers.setStaticField(Endpoints.class, "bases", new String[0]);
+        org.robolectric.util.ReflectionHelpers.setStaticField(ProfileCatalog.class, "current", java.util.Collections.emptyList());
+        java.util.concurrent.ScheduledThreadPoolExecutor serial =
+                org.robolectric.util.ReflectionHelpers.getStaticField(LinkService.class, "serial");
+        java.util.concurrent.CountDownLatch release = new java.util.concurrent.CountDownLatch(1);
+        java.util.concurrent.atomic.AtomicInteger starts = new java.util.concurrent.atomic.AtomicInteger();
+        org.robolectric.android.controller.ServiceController<LinkService> controller = Robolectric.buildService(LinkService.class);
+        LinkService service = controller.create().get();
+        Runnable event = () -> { if (service.starting) starts.incrementAndGet(); };
+        try {
+            assertFalse(serial.allowsCoreThreadTimeOut());
+            LinkService.addListener(event);
+            serial.submit(() -> release.await(8, java.util.concurrent.TimeUnit.SECONDS));
+            for (int i = 1; i <= 50; i++) {
+                service.onStartCommand(new android.content.Intent(LinkService.RESTART), 0, i);
+            }
+            assertTrue((boolean) org.robolectric.util.ReflectionHelpers.callInstanceMethod(service, "startupCancelled"));
+            release.countDown();
+            serial.submit(() -> {}).get(5, java.util.concurrent.TimeUnit.SECONDS);
+            assertEquals(1, starts.get());
+            assertEquals("Сначала добавьте профиль.", service.error);
+            assertFalse((boolean) org.robolectric.util.ReflectionHelpers.callInstanceMethod(service, "startupCancelled"));
+            assertFalse(Prefs.get(app).getBoolean("wanted", true));
+            int port = Prefs.localPort(app);
+            assertTrue(port > 0);
+            service.onStartCommand(new android.content.Intent(LinkService.STOP), 0, 51);
+            assertEquals(android.app.Service.START_NOT_STICKY, service.onStartCommand(null, 0, 52));
+            serial.submit(() -> {}).get(5, java.util.concurrent.TimeUnit.SECONDS);
+            assertFalse(Prefs.get(app).getBoolean("wanted", true));
+            assertEquals(1, starts.get());
+        } finally {
+            release.countDown();
+            LinkService.removeListener(event);
+            controller.destroy();
+            serial.submit(() -> {}).get(5, java.util.concurrent.TimeUnit.SECONDS);
+            org.robolectric.util.ReflectionHelpers.setStaticField(Endpoints.class, "bases", oldBases);
+            org.robolectric.util.ReflectionHelpers.setStaticField(ProfileCatalog.class, "current", oldCatalog);
+        }
+        assertTrue(serial.allowsCoreThreadTimeOut());
+        assertNull(LinkService.live);
+        assertNull(org.robolectric.util.ReflectionHelpers.getField(service, "local"));
+        idle();
     }
 
     @Test public void stoppingServiceCancelsPendingTrafficUpdate() {
@@ -288,6 +810,29 @@ public class UiTest {
         org.robolectric.util.ReflectionHelpers.callInstanceMethod(service, "closeEngine");
         assertTrue(task.isCancelled());
         assertNull(org.robolectric.util.ReflectionHelpers.getField(service, "trafficTask"));
+    }
+
+    @Test public void inactiveScreenDoesNotPollConfirmedTrafficWithoutFallback() {
+        LinkService service = Robolectric.buildService(LinkService.class).get();
+        org.robolectric.util.ReflectionHelpers.setField(service, "telegramConfigured", true);
+        org.robolectric.util.ReflectionHelpers.setField(service, "screenInteractive", false);
+        service.stage = ConnectionStage.ACTIVE;
+        for (int i = 0; i < 1000; i++) {
+            org.robolectric.util.ReflectionHelpers.callInstanceMethod(service, "queueTrafficUpdate");
+        }
+        assertNull(org.robolectric.util.ReflectionHelpers.getField(service, "trafficTask"));
+        org.robolectric.util.ReflectionHelpers.setField(service, "fallbackConfigured", true);
+        org.robolectric.util.ReflectionHelpers.callInstanceMethod(service, "queueTrafficUpdate");
+        java.util.concurrent.ScheduledFuture<?> task =
+                org.robolectric.util.ReflectionHelpers.getField(service, "trafficTask");
+        assertNotNull(task);
+        assertTrue(task.getDelay(java.util.concurrent.TimeUnit.MILLISECONDS) > 4000);
+        for (int i = 0; i < 1000; i++) {
+            org.robolectric.util.ReflectionHelpers.callInstanceMethod(service, "queueTrafficUpdate");
+        }
+        assertSame(task, org.robolectric.util.ReflectionHelpers.getField(service, "trafficTask"));
+        org.robolectric.util.ReflectionHelpers.callInstanceMethod(service, "closeEngine");
+        assertTrue(task.isCancelled());
     }
 
     @Test public void trafficUsesActiveMonitorUnlessFallbackNeedsStallChecks() {
@@ -315,6 +860,28 @@ public class UiTest {
         }
     }
 
+    @Test public void oldRouteCheckCannotFinishNewCheck() {
+        LinkService service = Robolectric.buildService(LinkService.class).get();
+        XrayEngine engine = new XrayEngine();
+        Object old = new Object();
+        Object fresh = new Object();
+        org.robolectric.util.ReflectionHelpers.setField(service, "routeCheck", old);
+        org.robolectric.util.ReflectionHelpers.setField(service, "lastTraffic", 100022L);
+        org.robolectric.util.ReflectionHelpers.setField(service, "awaitingReply", 100041L);
+        org.robolectric.util.ReflectionHelpers.callInstanceMethod(service, "resetTraffic");
+        assertNull(org.robolectric.util.ReflectionHelpers.getField(service, "routeCheck"));
+        assertEquals(0L, (long) org.robolectric.util.ReflectionHelpers.getField(service, "awaitingReply"));
+        assertEquals(0L, (long) org.robolectric.util.ReflectionHelpers.getField(service, "lastTraffic"));
+        org.robolectric.util.ReflectionHelpers.setField(service, "routeCheck", fresh);
+        boolean accepted = org.robolectric.util.ReflectionHelpers.callInstanceMethod(service, "finishRouteCheck",
+                org.robolectric.util.ReflectionHelpers.ClassParameter.from(Object.class, old),
+                org.robolectric.util.ReflectionHelpers.ClassParameter.from(XrayEngine.class, engine));
+        assertFalse(accepted);
+        assertSame(fresh, org.robolectric.util.ReflectionHelpers.getField(service, "routeCheck"));
+        org.robolectric.util.ReflectionHelpers.callInstanceMethod(service, "closeEngine");
+        assertNull(org.robolectric.util.ReflectionHelpers.getField(service, "routeCheck"));
+    }
+
     @Test public void stableRouteStopsDelayedRotation() {
         LinkService service = Robolectric.buildService(LinkService.class).get();
         java.util.Set<String> failed = org.robolectric.util.ReflectionHelpers.getField(service, "failedRoutes");
@@ -330,6 +897,83 @@ public class UiTest {
         } finally {
             executor.shutdownNow();
         }
+    }
+
+    @Test public void vaultFormatIsReadableWithPreviousIvAndTagLayout() throws Exception {
+        byte[] key = new byte[32];
+        new java.util.Random(132).nextBytes(key);
+        javax.crypto.spec.SecretKeySpec secret = new javax.crypto.spec.SecretKeySpec(key, "AES");
+        StringBuilder text = new StringBuilder();
+        for (int i = 0; i < 256; i++) text.append("Профиль ").append(i).append(" ").append(VLESS).append(REALITY).append("\n");
+        for (String plain : new String[]{"", "[]", "Швейцария", text.toString()}) {
+            javax.crypto.Cipher enc = javax.crypto.Cipher.getInstance("AES/GCM/NoPadding");
+            enc.init(javax.crypto.Cipher.ENCRYPT_MODE, secret);
+            String stored = ProfileVault.encrypt(plain, enc);
+            assertTrue(stored.startsWith("gcm1."));
+            byte[] blob = android.util.Base64.decode(stored.substring(5), android.util.Base64.NO_WRAP);
+            byte[] original = plain.getBytes(java.nio.charset.StandardCharsets.UTF_8);
+            assertEquals(12 + original.length + 16, blob.length);
+            javax.crypto.Cipher dec = javax.crypto.Cipher.getInstance("AES/GCM/NoPadding");
+            dec.init(javax.crypto.Cipher.DECRYPT_MODE, secret, new javax.crypto.spec.GCMParameterSpec(128, blob, 0, 12));
+            assertArrayEquals(original, dec.doFinal(blob, 12, blob.length - 12));
+        }
+    }
+
+    @Test public void importedProfilesRoundTripAndReleaseUnderMemoryPressure() throws Exception {
+        String source = "https://list.invalid/s?key=%22%5C&flag=1";
+        String link = "hy2://test@duplicate.invalid:443#Имя%20%22профиля%22";
+        java.util.List<Profiles.Entry> originals = java.util.Arrays.asList(
+                new Profiles.Entry("тест\"\\\n", link, source),
+                new Profiles.Entry("two", "hy2://test@second.invalid:443", source),
+                new Profiles.Entry("three", "hy2://test@third.invalid:443", ""));
+        String saved = Profiles.serialize(originals);
+        java.util.List<Profiles.Entry> parsed = Profiles.decode(saved);
+        assertEquals(3, parsed.size());
+        for (int i = 0; i < parsed.size(); i++) {
+            assertEquals(originals.get(i).id, parsed.get(i).id);
+            assertEquals(originals.get(i).name, parsed.get(i).name);
+            assertEquals(originals.get(i).link, parsed.get(i).link);
+            assertEquals(originals.get(i).source, parsed.get(i).source);
+        }
+        assertSame(parsed.get(0).source, parsed.get(1).source);
+        android.app.Application app = RuntimeEnvironment.getApplication();
+        Prefs.get(app).edit().clear().putString("profiles_v1", saved).putString("profile_id", "two").commit();
+        assertEquals("two", Profiles.selected(app).id);
+        for (int level : new int[]{android.content.ComponentCallbacks2.TRIM_MEMORY_RUNNING_LOW,
+                android.content.ComponentCallbacks2.TRIM_MEMORY_RUNNING_CRITICAL,
+                android.content.ComponentCallbacks2.TRIM_MEMORY_BACKGROUND}) {
+            Class<?> type = Class.forName("app.volna.Profiles$Cache");
+            java.lang.reflect.Constructor<?> constructor = type.getDeclaredConstructor(String.class, java.util.List.class);
+            constructor.setAccessible(true);
+            Object cache = constructor.newInstance(saved, parsed);
+            org.robolectric.util.ReflectionHelpers.setStaticField(Profiles.class, "cache", cache);
+            app.onTrimMemory(android.content.ComponentCallbacks2.TRIM_MEMORY_UI_HIDDEN);
+            assertSame(cache, org.robolectric.util.ReflectionHelpers.getStaticField(Profiles.class, "cache"));
+            app.onTrimMemory(level);
+            assertNull(org.robolectric.util.ReflectionHelpers.getStaticField(Profiles.class, "cache"));
+            assertEquals("two", Profiles.selected(app).id);
+        }
+    }
+
+    @Test public void updateCheckSharesCooldownAndRejectsLateResultsFromPreviousSite() throws Exception {
+        Context app = RuntimeEnvironment.getApplication();
+        String origin = "https://a.invalid";
+        Prefs.get(app).edit().clear().commit();
+        Updates.changeSite(app, origin);
+        long now = 1700000000000L;
+        assertTrue(Updates.due(app, now));
+        Updates.recordCheck(app, origin, false, now);
+        assertFalse(Updates.due(app, now + 899999));
+        assertTrue(Updates.due(app, now + 900000));
+        assertTrue(Updates.due(app, now - 1));
+        Updates.recordCheck(app, origin, true, now);
+        assertFalse(Prefs.get(app).contains("update_retry_site"));
+        assertFalse(Updates.due(app, now + Updates.CHECK_INTERVAL_MS - 1));
+        assertTrue(Updates.due(app, now + Updates.CHECK_INTERVAL_MS));
+        assertTrue(Updates.due(app, now - 1));
+        Updates.changeSite(app, "https://b.invalid");
+        Updates.recordCheck(app, origin, true, now + 1);
+        assertTrue(Updates.due(app, now + 2));
     }
 
     @Test public void manualDuplicateKeepsSelection() throws Exception {
@@ -390,10 +1034,10 @@ public class UiTest {
                 reality + "xhttp", vless + "security=tls&type=ws", "hy2://test@127.0.0.1:443?sni=example.invalid"};
         for (int active = 0; active < links.length; active++) {
             for (int primary = 0; primary < 4; primary++) {
-                org.json.JSONObject outbound = ProxyProfile.parse(links[active]).outbound;
+                org.json.JSONObject outbound = ProxyProfile.parse(links[active]).outbound();
                 org.json.JSONObject config = VlessProfile.config("/tmp/s.sock", java.util.UUID.randomUUID().toString(),
                         java.util.UUID.randomUUID().toString(), outbound, "/tmp/h.sock", "127.0.0.1");
-                org.json.JSONObject probe = ProxyProfile.parse(links[primary]).outbound;
+                org.json.JSONObject probe = ProxyProfile.parse(links[primary]).outbound();
                 VlessProfile.addRecovery(config, probe, "/tmp/r.sock", "127.0.0.1");
                 assertSame(outbound, config.getJSONArray("outbounds").getJSONObject(0));
                 assertEquals("profile", outbound.getString("tag"));

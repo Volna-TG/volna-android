@@ -45,7 +45,6 @@ mod tests {
 
     #[test]
     fn aes256_ctr_matches_nist_vector_across_updates() {
-        // NIST SP 800-38A F.5.5, first two blocks.
         let key = hex("603deb1015ca71be2b73aef0857d77811f352c073b6108d72d9810a30914dff4");
         let iv = hex("f0f1f2f3f4f5f6f7f8f9fafbfcfdfeff");
         let mut bytes = hex("6bc1bee22e409f96e93d7e117393172aae2d8a571e03ac9c9eb76fac45af8e51");
@@ -66,8 +65,6 @@ mod tests {
 
     #[test]
     fn parses_handshake_fields_and_rejects_invalid_values() {
-        // Bytes 0..55 and secret 0..15 are fixed. The eight-byte tails were
-        // encrypted independently with OpenSSL AES-256-CTR at stream offset 56.
         let mut raw = [0u8; 64];
         for (index, byte) in raw[..56].iter_mut().enumerate() {
             *byte = index as u8;
@@ -77,9 +74,9 @@ mod tests {
             ("7fb7a7ada1f493db", Some([1000, 1, 0xddddddddu32 as i32])),
             ("4c84949eb80893db", Some([1, 0, 0xeeeeeeeeu32 as i32])),
             ("4d85959f510b93db", Some([1000, 0, 0xefefefefu32 as i32])),
-            ("da3c4e62ba0893db", None), // Unsupported tag.
-            ("7fb7a7adb90893db", None), // DC zero.
-            ("4c84949eaef493db", None), // DC -1001.
+            ("da3c4e62ba0893db", None),
+            ("7fb7a7adb90893db", None),
+            ("4c84949eaef493db", None),
         ] {
             raw[56..].copy_from_slice(&hex(tail));
             assert_eq!(handshake(&raw, &secret), expected, "fixture {tail}");

@@ -15,6 +15,8 @@ from pathlib import Path
 class Echo(socketserver.BaseRequestHandler):
     def handle(self):
         self.request.settimeout(4)
+        if not self.server.marker:
+            self.request.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
         version, count = read(self.request,2)
         assert version == 5 and 0 in read(self.request,count)
         self.request.sendall(b"\x05\0")
@@ -34,8 +36,12 @@ def serve(marker):
 def connect(path):
     client = socket.socket(socket.AF_UNIX)
     client.settimeout(3)
-    client.connect(str(path))
-    return client
+    try:
+        client.connect(str(path))
+        return client
+    except OSError:
+        client.close()
+        raise
 
 def read(client, length):
     data = b""

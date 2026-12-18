@@ -65,7 +65,7 @@ public final class NativeCryptoTest {
         Cipher upstream = reference(upstreamKey, iv);
         try (NativeCrypto.Stream decrypt = new NativeCrypto.Stream(clientKey, iv);
              NativeCrypto.Stream encrypt = new NativeCrypto.Stream(upstreamKey, iv)) {
-            for (int size : new int[]{1, 15, 16, 17, 64, 65, 256, 257, 1024, 1025, 4095, 4096, 4097, 8192, 8193, data.length, 23}) {
+            for (int size : new int[]{1, 15, 16, 17, 64, 65, 256, 257, 1024, 1025, 2047, 2048, 2049, 4095, 4096, 4097, 8192, 8193, data.length, 23}) {
                 byte[] plain = new byte[size];
                 for (int i = 0; i < size; i++) plain[i] = (byte) (i - size);
                 Arrays.fill(data, (byte) 109);
@@ -100,7 +100,35 @@ public final class NativeCryptoTest {
         }
     }
 
+    private static void maskedCopy() {
+        int mask = 0xfe13a702;
+        byte[] source = new byte[8217], target = new byte[8217];
+        new java.util.Random(31).nextBytes(source);
+        byte[] unchanged = source.clone();
+        for (int length : new int[]{0, 1, 3, 7, 8, 63, 511, 512, 1024, 1025, 2048, 2049, 4096, 4097, 8187, 8192}) {
+            for (int off = 0; off < 8; off++) {
+                Arrays.fill(target, (byte) 111);
+                byte[] expected = target.clone();
+                for (int i = 0; i < length; i++)
+                    expected[9 - off + i] = (byte)(source[off + i] ^ (mask >>> (8 * (i & 3))));
+                NativeCrypto.copyMasked(source, off, target, 9 - off, length, mask);
+                requireEqual(expected, target, "masked copy");
+                requireEqual(unchanged, source, "source modified");
+            }
+        }
+        byte[] before = target.clone();
+        for (int[] range : new int[][]{{0,0,-1},{0,0,8193},{-1,0,1},{0,-1,1},{8217,0,1},{0,8217,1},
+                {Integer.MAX_VALUE,0,1},{0,Integer.MAX_VALUE,1}}) {
+            try {
+                NativeCrypto.copyMasked(source, range[0], target, range[1], range[2], mask);
+                throw new AssertionError("Invalid range accepted");
+            } catch (IllegalArgumentException | IndexOutOfBoundsException expected) { }
+            requireEqual(before, target, "Failed copy changed output");
+        }
+    }
+
     public static void main(String[] args) throws Exception {
+        maskedCopy();
         byte[] raw = new byte[64];
         byte[] secret = new byte[16];
         for (int i = 0; i < 56; i++) raw[i] = (byte) i;

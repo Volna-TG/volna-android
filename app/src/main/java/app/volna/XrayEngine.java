@@ -19,7 +19,7 @@ final class XrayEngine {
  private java.util.UUID gatewayId, directId;
  private File health, recovery;
  private String recoveryLink;
- private long lastReceived, pendingSince;
+ private final RouteTraffic traffic = new RouteTraffic();
 
  boolean isRunning() {
   Process current = process;
@@ -30,7 +30,7 @@ final class XrayEngine {
   client.setSoTimeout(5000);
   SocksRequest request = SocksRequest.authenticate(proxy, client, password);
   if (request == null) return;
-  try (LocalSocket tunnel = openInternal(gateway, 0)) {
+  try (LocalSocket tunnel = openInternal(gateway, 0); RouteTraffic.Flow flow = traffic.open()) {
    if (!proxy.attachUpstream(client, tunnel)) return;
    boolean direct = useVpn.getAsBoolean();
    request.writeVlessHeader(tunnel.getOutputStream(), direct ? directId : gatewayId);
@@ -54,9 +54,12 @@ final class XrayEngine {
      return super.read(buffer, offset, length);
     }
    };
-   proxy.forward(client, incoming, tunnel.getOutputStream(), tunnel::shutdownOutput, tunnel,
-           () -> { if (useVpn.getAsBoolean() == direct && sent()) onTraffic.run(); },
-           () -> { if (useVpn.getAsBoolean() == direct && received()) onTraffic.run(); });
+   proxy.forward(client, incoming, tunnel.getOutputStream(), () -> {
+               flow.outputClosed();
+               tunnel.shutdownOutput();
+           }, tunnel,
+           () -> { if (useVpn.getAsBoolean() == direct && flow.sending(SystemClock.elapsedRealtime())) onTraffic.run(); },
+           () -> { if (useVpn.getAsBoolean() == direct && flow.received(SystemClock.elapsedRealtime())) onTraffic.run(); });
   }
  }
 
@@ -106,7 +109,7 @@ final class XrayEngine {
                    outbound, health.getAbsolutePath(), location);
    if (primaryLink != null) {
     recovery = new File(context.getNoBackupFilesDir(), scope + "-r.sock");
-    VlessProfile.addRecovery(config, ProxyProfile.parse(primaryLink).outbound, recovery.getAbsolutePath(), location);
+    VlessProfile.addRecovery(config, ProxyProfile.parse(primaryLink).outbound(), recovery.getAbsolutePath(), location);
     recoveryLink = primaryLink;
    }
    byte[] settings = config.toString().getBytes(StandardCharsets.UTF_8);
@@ -160,39 +163,11 @@ final class XrayEngine {
   } catch (IOException unavailable) { return false; }
  }
 
- private synchronized boolean sent() {
-  if (pendingSince != 0) return false;
-  pendingSince = SystemClock.elapsedRealtime();
-  return true;
- }
+ RouteTraffic.Snapshot traffic() { return traffic.snapshot(); }
 
- private synchronized boolean received() {
-  long now = SystemClock.elapsedRealtime();
-  boolean report = pendingSince != 0 || lastReceived == 0 || now - lastReceived >= 40_000;
-  pendingSince = 0;
-  lastReceived = now;
-  return report;
- }
+ void clearPending(long observed) { traffic.clearThrough(observed); }
 
- static final class Traffic {
-  final long receivedAt, pendingSince;
-  Traffic(long receivedAt, long pendingSince) {
-   this.receivedAt = receivedAt;
-   this.pendingSince = pendingSince;
-  }
- }
-
- synchronized Traffic traffic() {
-  return new Traffic(lastReceived, pendingSince);
- }
-
- synchronized void clearPending(long observed) {
-  if (pendingSince == observed) pendingSince = 0;
- }
-
- synchronized void resetTraffic() {
-  lastReceived = pendingSince = 0;
- }
+ void resetTraffic() { traffic.reset(); }
 
  boolean probeTelegram() {
   return probeEndpoint(health);
@@ -210,19 +185,12 @@ final class XrayEngine {
   if (endpoint == null) return false;
   try (LocalSocket socket = openInternal(endpoint, 3700)) {
    return probeTelegram(socket);
-  } catch (IOException unavailable) { return false; }
+  } catch (IOException | RuntimeException unavailable) { return false; }
  }
 
  private boolean probeTelegram(LocalSocket socket) throws IOException {
-   TelegramProbe probe = new TelegramProbe();
-   socket.getOutputStream().write(0xef);
-   socket.getOutputStream().write(probe.request());
-   DataInputStream in = new DataInputStream(socket.getInputStream());
-   int size = in.readUnsignedByte();
-   if (size < 10 || size >= 127) return false;
-   byte[] response = new byte[40];
-   in.readFully(response);
-   return probe.accepts(response);
+  return new TelegramProbe().check(socket.getInputStream(), socket.getOutputStream(),
+          socket::setSoTimeout, SystemClock::elapsedRealtime, 3700);
  }
 
  private static LocalSocket openInternal(File endpoint, int timeout) throws IOException {
@@ -239,6 +207,7 @@ final class XrayEngine {
 
  void stop() {
   ready = false;
+  traffic.reset();
   Process child = process;
   process = null;
   try {

@@ -12,7 +12,7 @@ from xray_loopback import connect, measure, read, serve
 
 
 @contextmanager
-def engine(binary, template, ports, directory):
+def engine(binary, template, ports, directory, environment=None):
     config = json.loads(template.read_text())
     paths = {}
     clients = []
@@ -28,7 +28,7 @@ def engine(binary, template, ports, directory):
         key = "recovery" if template.stem == "probe" else entry["tag"]
         entry.update(protocol="socks", settings=dict(servers=[dict(address="127.0.0.1", port=ports[key])]))
     with subprocess.Popen([binary, "run", "-format", "json", "-config", "stdin:"],
-                          stdin=subprocess.PIPE, stdout=subprocess.DEVNULL) as child:
+                          stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, env=environment) as child:
         try:
             child.stdin.write(json.dumps(config).encode())
             child.stdin.close()

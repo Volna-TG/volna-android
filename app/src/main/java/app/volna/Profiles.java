@@ -10,7 +10,7 @@ import java.net.URISyntaxException;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.HashMap;
-import java.util.LinkedHashSet;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.UUID;
 import javax.net.ssl.HttpsURLConnection;
@@ -19,6 +19,7 @@ import org.json.JSONObject;
 
 public final class Profiles {
     private static final int MAX_BYTES = 1024 * 1024;
+    private static final int MAX_LINK = 8192;
     private static final int MAX_PROFILES = 256;
     private static final String KEY = "profiles_v1";
     private static final String SELECTED_ID = "profile_id";
@@ -27,56 +28,64 @@ public final class Profiles {
     public static final class Entry {
         public final String id, link, source, name;
 
-        private Entry(String mode, String label, String uri, boolean bundled) {
-            id = mode;
-            name = label;
-            source = "";
-            link = uri;
+        private Entry(String id, String link, String source, String name) {
+            this.id = id;
+            this.link = link;
+            this.source = source;
+            this.name = name;
         }
 
         public boolean managed() { return link.isEmpty() || id.startsWith("bundled-"); }
 
-        Entry(String id, String link, String source) throws Exception {
-            this.id = id;
-            this.link = link;
-            this.source = source;
-            ProxyProfile profile = ProxyProfile.parse(link);
-            String title = URI.create(link).getFragment();
-            title = title == null ? "" : title.replaceAll("[\\p{Cntrl}\\p{Cf}]", "").trim();
-            name = title.isEmpty() ? profile.label + " · " + profile.host : title.substring(0, Math.min(80, title.length()));
+        Entry(String id, String link, String source) {
+            this(id, link, source, ProxyProfile.parse(link).displayName());
         }
     }
 
-    private static String cachedValue;
-    private static List<Entry> cachedEntries;
+    private static final class Cache {
+        final String value;
+        final List<Entry> entries;
+
+        Cache(String value, List<Entry> entries) {
+            this.value = value;
+            this.entries = entries;
+        }
+    }
+
+    private static volatile Cache cache;
+
+    static void releaseCache() { cache = null; }
 
     private static List<Entry> load(Context context) throws Exception {
         SharedPreferences prefs = Prefs.get(context);
         String saved = prefs.getString(KEY, null);
-        if (saved == null) return new ArrayList<>();
-        if (saved.equals(cachedValue) && cachedEntries != null) return cachedEntries;
+        if (saved == null) {
+            releaseCache();
+            return java.util.Collections.emptyList();
+        }
+        Cache stored = cache;
+        if (stored != null && saved.equals(stored.value)) return stored.entries;
         if (saved.startsWith(ProfileVault.PREFIX)) {
             List<Entry> decoded = decode(ProfileVault.open(saved));
-            cachedValue = saved;
-            cachedEntries = decoded;
+            cache = new Cache(saved, decoded);
             return decoded;
         }
 
         List<Entry> entries = decode(saved);
         try {
-            prefs.edit().putString(KEY, ProfileVault.seal(saved)).apply();
-        } catch (Exception migrationUnavailable) {
-
-        }
+            String encrypted = ProfileVault.seal(saved);
+            prefs.edit().putString(KEY, encrypted).apply();
+            cache = new Cache(encrypted, entries);
+        } catch (Exception migrationUnavailable) { }
         return entries;
     }
 
     static final String STANDARD = "cf80";
 
-    private static final Entry DEFAULT = new Entry(STANDARD, "Стандарт", "", true);
+    private static final Entry DEFAULT = new Entry(STANDARD, "", "", "Стандарт");
 
     static Entry bundled(String id, String label, String uri) {
-        return new Entry("bundled-" + id, label, uri, true);
+        return new Entry("bundled-" + id, uri, "", label);
     }
 
     public static synchronized List<Entry> list(Context context) {
@@ -123,6 +132,8 @@ public final class Profiles {
         SharedPreferences prefs = Prefs.get(context);
         String id = prefs.getString(BACKUP_ID, "");
         if (id.isEmpty()) return null;
+        Entry primary = selected(context);
+        if (primary != null && primary.id.equals(id)) return null;
         if (STANDARD.equals(id) && Endpoints.hasStandard()) return DEFAULT;
         for (Entry entry : ProfileCatalog.entries(context)) if (entry.id.equals(id)) return entry;
         try {
@@ -134,32 +145,49 @@ public final class Profiles {
         return null;
     }
 
-    static synchronized void setBackup(Context context, String id) {
+    static synchronized boolean setBackup(Context context, String id) {
         SharedPreferences.Editor editor = Prefs.get(context).edit();
         if (id.isEmpty()) editor.remove(BACKUP_ID).apply();
-        else if (find(context, id) != null) editor.putString(BACKUP_ID, id).apply();
+        else {
+            Entry primary = selected(context);
+            if (primary == null || primary.id.equals(id) || find(context, id) == null) return false;
+            editor.putString(BACKUP_ID, id).apply();
+        }
+        return true;
     }
 
     public static synchronized boolean select(Context context, String id) {
         if (find(context, id) == null) return false;
-        Prefs.get(context).edit().putString(SELECTED_ID, id).remove("last_error").apply();
+        SharedPreferences prefs = Prefs.get(context);
+        SharedPreferences.Editor editor = prefs.edit().putString(SELECTED_ID, id).remove("last_error");
+        if (id.equals(prefs.getString(BACKUP_ID, ""))) editor.remove(BACKUP_ID);
+        editor.apply();
         return true;
     }
 
     private static String encode(List<Entry> entries) throws Exception {
-        JSONArray array = new JSONArray();
-        for (Entry entry : entries)
-            array.put(new JSONObject().put("id", entry.id).put("link", entry.link).put("source", entry.source));
-        return ProfileVault.seal(array.toString());
+        return ProfileVault.seal(serialize(entries));
     }
 
-    private static List<Entry> decode(String plain) throws Exception {
-        List<Entry> entries = new ArrayList<>();
+    static String serialize(List<Entry> entries) throws Exception {
+        org.json.JSONStringer output = new org.json.JSONStringer().array();
+        for (Entry entry : entries) {
+            output.object().key("id").value(entry.id).key("link").value(entry.link)
+                    .key("source").value(entry.source).endObject();
+        }
+        return output.endArray().toString();
+    }
+
+    static List<Entry> decode(String plain) throws Exception {
         JSONArray array = new JSONArray(plain);
+        List<Entry> entries = new ArrayList<>(array.length());
+        HashMap<String, String> sources = new HashMap<>();
         for (int i = 0; i < array.length(); i++) {
             try {
                 JSONObject item = array.getJSONObject(i);
-                entries.add(new Entry(item.getString("id"), item.getString("link"), item.getString("source")));
+                String source = item.getString("source");
+                String known = sources.putIfAbsent(source, source);
+                entries.add(new Entry(item.getString("id"), item.getString("link"), known == null ? source : known));
             } catch (Exception ignored) { }
         }
         return entries;
@@ -176,7 +204,7 @@ public final class Profiles {
         SharedPreferences.Editor editor = prefs.edit().putString(KEY, encode(entries))
                 .putString(SELECTED_ID, selectedId).remove("last_error");
         String backup = prefs.getString(BACKUP_ID, "");
-        if (!backup.isEmpty() && !builtin(context, backup) && entries.stream().noneMatch(entry -> entry.id.equals(backup))) {
+        if (backup.equals(selectedId) || !backup.isEmpty() && !builtin(context, backup) && entries.stream().noneMatch(entry -> entry.id.equals(backup))) {
             editor.remove(BACKUP_ID);
         }
         return editor;
@@ -196,8 +224,7 @@ public final class Profiles {
         }
         String lastError = prefs.getString("last_error", null);
         if (editor.commit()) {
-            cachedValue = prefs.getString(KEY, null);
-            cachedEntries = entries;
+            cache = new Cache(prefs.getString(KEY, null), entries);
             return;
         }
 
@@ -247,16 +274,54 @@ public final class Profiles {
         LinkService.profilesChanged();
     }
 
+    static final class ImportResult {
+        final int count, skipped, editOffset;
+        final String firstProblem;
+
+        ImportResult(Parsed parsed) {
+            count = parsed.titles.size();
+            skipped = parsed.skipped;
+            editOffset = parsed.editOffset;
+            firstProblem = parsed.firstProblem;
+        }
+    }
+
+    static final class Parsed {
+        final LinkedHashMap<String, String> titles = new LinkedHashMap<>();
+        int skipped;
+        String firstProblem;
+        int editOffset = -1;
+
+        void skip(int line, int offset, String problem) {
+            if (++skipped == 1) {
+                firstProblem = "Строка " + line + ". " + problem;
+                editOffset = offset;
+            }
+        }
+    }
+
     public static int importInput(Context context, String raw) throws Exception {
+        return importProfiles(context, raw).count;
+    }
+
+    static ImportResult importProfiles(Context context, String raw) throws Exception {
+        if (raw.length() > MAX_BYTES) throw new ProfileProblem("Список слишком большой. Разделите его на части до 1 МБ.");
         String source = "";
         String body = raw.trim();
-        if (body.isEmpty()) throw new IllegalArgumentException("Вставьте ссылку на профиль или HTTPS-подписку");
-        if (body.length() > MAX_BYTES) throw new IllegalArgumentException("Список слишком большой");
+        if (body.startsWith("\uFEFF")) body = body.substring(1).trim();
+        if (body.isEmpty()) throw new ProfileProblem("Вставьте ссылку на профиль или HTTPS-подписку.");
+        boolean multiple = body.indexOf('\n') >= 0 || body.indexOf('\r') >= 0;
+        if (body.regionMatches(true, 0, "http://", 0, 7) && !multiple)
+            throw new ProfileProblem("Для подписки нужна защищённая ссылка, которая начинается с https://.");
         if (body.regionMatches(true, 0, "https://", 0, 8)) {
+            if (body.length() > MAX_LINK) throw new ProfileProblem("Адрес подписки длиннее 8192 символов. Проверьте ссылку.");
+            if (multiple) throw new ProfileProblem("Добавляйте HTTPS-подписки по одной, отдельно от ссылок на профили.");
             source = body;
             body = download(source);
         }
-        LinkedHashSet<String> links = parse(body);
+        Parsed parsed = source.isEmpty() ? parse(raw) : parse(body, false);
+        ImportResult result = new ImportResult(parsed);
+        java.util.Set<String> links = parsed.titles.keySet();
         synchronized (Profiles.class) {
             List<Entry> old = load(context);
             List<Entry> entries = new ArrayList<>(), replaced = new ArrayList<>();
@@ -267,16 +332,16 @@ public final class Profiles {
                 if (source.isEmpty() || !sameSource) entries.add(entry);
                 else replaced.add(entry);
             }
-            if (!replaced.isEmpty() && links.equals(existing.keySet())) return links.size();
+            if (!replaced.isEmpty() && links.equals(existing.keySet())) return result;
             List<Entry> imported = new ArrayList<>();
             for (String link : links) {
                 Entry retainedEntry = existing.get(link);
                 if (retainedEntry != null && source.isEmpty()) continue;
-                imported.add(retainedEntry != null ? retainedEntry : new Entry(UUID.randomUUID().toString(), link, source));
+                imported.add(retainedEntry != null ? retainedEntry : new Entry(UUID.randomUUID().toString(), link, source, parsed.titles.get(link)));
             }
-            if (source.isEmpty() && imported.isEmpty()) return links.size();
+            if (source.isEmpty() && imported.isEmpty()) return result;
             entries.addAll(imported);
-            if (entries.size() > MAX_PROFILES) throw new IllegalArgumentException("Лимит — 256 профилей");
+            if (entries.size() > MAX_PROFILES) throw new ProfileProblem("Можно сохранить до 256 профилей. Удалите ненужные профили или выберите меньше ссылок.");
             String selectedId = Prefs.get(context).getString(SELECTED_ID, "");
             boolean retained = builtin(context, selectedId) || entries.stream().anyMatch(item -> item.id.equals(selectedId));
             String nextSelected = retained ? selectedId : !imported.isEmpty() ? imported.get(0).id : entries.get(0).id;
@@ -292,43 +357,62 @@ public final class Profiles {
             }
             commit(context, editor, key, entries);
             LinkService.profilesChanged();
-            return links.size();
+            return result;
         }
     }
 
-    private static LinkedHashSet<String> parse(String raw) {
-        String body = raw.trim().replace("\uFEFF", "");
+    static Parsed parse(String raw) {
+        return parse(raw, true);
+    }
+
+    private static Parsed parse(String raw, boolean editable) {
+        String body = raw;
         if (!body.contains("://")) {
             try {
-                String encoded = body.replaceAll("\\s+", "");
+                String encoded = raw.trim();
+                if (encoded.startsWith("\uFEFF")) encoded = encoded.substring(1);
                 int flags = encoded.contains("_") || encoded.contains("-") ? Base64.URL_SAFE : Base64.DEFAULT;
                 body = new String(Base64.decode(encoded, flags), StandardCharsets.UTF_8);
+                editable = false;
             } catch (IllegalArgumentException ignored) {}
         }
-        LinkedHashSet<String> links = new LinkedHashSet<>();
-        IllegalArgumentException firstError = null;
+        Parsed parsed = new Parsed();
+        int line = 0;
         for (int offset = 0; offset < body.length();) {
-            int end = body.indexOf('\n', offset);
-            if (end < 0) end = body.length();
-            String link = body.substring(offset, end).trim();
-            offset = end + 1;
-            if (link.isEmpty() || link.length() > 8192 || links.contains(link)) continue;
-            try {
-                ProxyProfile.parse(link);
-            } catch (IllegalArgumentException unsupported) {
-                if (firstError == null && (link.regionMatches(true, 0, "vless://", 0, 8)
-                        || link.regionMatches(true, 0, "hysteria2://", 0, 12)
-                        || link.regionMatches(true, 0, "hy2://", 0, 6))) firstError = unsupported;
+            line++;
+            int start = offset;
+            while (offset < body.length() && body.charAt(offset) != '\n' && body.charAt(offset) != '\r') offset++;
+            int end = offset;
+            if (offset < body.length()) {
+                offset++;
+                if (body.charAt(end) == '\r' && offset < body.length() && body.charAt(offset) == '\n') offset++;
+            }
+            while (start < end && (body.charAt(start) <= ' ' || body.charAt(start) == '\uFEFF')) start++;
+            while (end > start && body.charAt(end - 1) <= ' ') end--;
+            if (start == end || body.charAt(start) == '#') continue;
+            int editOffset = editable ? start : -1;
+            if (end - start > MAX_LINK) {
+                parsed.skip(line, editOffset, "Ссылка длиннее 8192 символов. Вставьте каждую ссылку с новой строки.");
                 continue;
             }
-            links.add(link);
-            if (links.size() > MAX_PROFILES) throw new IllegalArgumentException("В подписке больше 256 профилей");
+            String link = body.substring(start, end);
+            if (parsed.titles.containsKey(link)) continue;
+            if (!link.contains("://")) {
+                parsed.skip(line, editOffset, "Не удалось прочитать ссылку. Проверьте, что она скопирована целиком.");
+                continue;
+            }
+            try {
+                parsed.titles.put(link, ProxyProfile.parse(link).displayName());
+            } catch (ProfileProblem problem) {
+                parsed.skip(line, editOffset, problem.getMessage());
+            }
+            if (parsed.titles.size() > MAX_PROFILES) throw new ProfileProblem("В списке больше 256 профилей. Разделите его на части.");
         }
-        if (links.isEmpty()) {
-            if (firstError != null) throw firstError;
-            throw new IllegalArgumentException("Нет совместимых профилей VLESS или Hysteria 2");
+        if (parsed.titles.isEmpty()) {
+            if (parsed.firstProblem != null) throw new ProfileProblem(parsed.firstProblem, parsed.editOffset);
+            throw new ProfileProblem("В списке нет ссылок VLESS или Hysteria 2. Проверьте содержимое подписки.");
         }
-        return links;
+        return parsed;
     }
 
     private static String download(String source) throws Exception {
@@ -336,11 +420,11 @@ public final class Profiles {
         try {
             uri = new URI(source);
         } catch (URISyntaxException invalid) {
-            throw new IllegalArgumentException("Нужна корректная HTTPS-ссылка подписки");
+            throw new ProfileProblem("Нужна корректная HTTPS-ссылка подписки.");
         }
         if (!"https".equalsIgnoreCase(uri.getScheme()) || uri.getHost() == null || uri.getRawUserInfo() != null ||
                 uri.getRawFragment() != null || uri.getPort() == 0 || uri.getPort() > 65535)
-            throw new IllegalArgumentException("Нужна корректная HTTPS-ссылка подписки");
+            throw new ProfileProblem("Нужна HTTPS-ссылка без логина, пароля и фрагмента после знака #.");
         HttpsURLConnection connection = (HttpsURLConnection) uri.toURL().openConnection();
         connection.setUseCaches(false);
         connection.setConnectTimeout(8000);
@@ -348,16 +432,19 @@ public final class Profiles {
         connection.setInstanceFollowRedirects(false);
         connection.setRequestProperty("User-Agent", "Volna-Android/2.4");
         try {
-            if (connection.getResponseCode() != 200) throw new IllegalArgumentException("Сервер подписки не вернул список");
+            int status = connection.getResponseCode();
+            if (status != 200) throw new ProfileProblem("Сервер подписки не вернул список (HTTP " + status + "). Проверьте адрес и срок действия подписки.");
+            if (connection.getContentLengthLong() > MAX_BYTES)
+                throw new ProfileProblem("Подписка больше 1 МБ. Выберите список меньшего размера.");
             long deadline = android.os.SystemClock.elapsedRealtime() + 15000;
             try (InputStream in = connection.getInputStream(); ByteArrayOutputStream out = new ByteArrayOutputStream()) {
                 byte[] buffer = new byte[8192];
                 for (int n; (n = in.read(buffer)) != -1;) {
-                    if (out.size() + n > MAX_BYTES) throw new IllegalArgumentException("Подписка больше 1 МБ");
-                    if (android.os.SystemClock.elapsedRealtime() > deadline) throw new java.io.IOException("Время загрузки истекло");
+                    if (out.size() + n > MAX_BYTES) throw new ProfileProblem("Подписка больше 1 МБ. Выберите список меньшего размера.");
+                    if (android.os.SystemClock.elapsedRealtime() > deadline) throw new java.net.SocketTimeoutException();
                     out.write(buffer, 0, n);
                 }
-                return new String(out.toByteArray(), StandardCharsets.UTF_8);
+                return out.toString("UTF-8");
             }
         } finally { connection.disconnect(); }
     }

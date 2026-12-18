@@ -4,8 +4,6 @@ import android.app.ActivityManager;
 import android.app.Application;
 import android.app.ApplicationExitInfo;
 import android.content.Context;
-import android.net.ConnectivityManager;
-import android.net.Network;
 import android.net.NetworkCapabilities;
 import android.os.Build;
 import android.util.AtomicFile;
@@ -35,16 +33,18 @@ public final class CrashReport extends Application {
   if (Build.VERSION.SDK_INT >= 30) new Thread(this::collectNative, "volna-crash-check").start();
  }
 
- static void connection(Context context, ConnectionStage current) {
-  stage = current.label;
-  try {
-   ConnectivityManager manager = context.getSystemService(ConnectivityManager.class);
-   Network active = manager.getActiveNetwork();
-   NetworkCapabilities caps = active == null ? null : manager.getNetworkCapabilities(active);
-   network = caps == null ? "Сеть недоступна" : caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN) ? "VPN"
-           : caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) ? "Wi-Fi"
-           : caps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR) ? "Мобильная сеть" : "Другая сеть";
-  } catch (Exception unavailable) { network = "—"; }
+ @Override public void onTrimMemory(int level) {
+  super.onTrimMemory(level);
+  if (level >= TRIM_MEMORY_BACKGROUND || level == TRIM_MEMORY_RUNNING_LOW || level == TRIM_MEMORY_RUNNING_CRITICAL)
+   Profiles.releaseCache();
+ }
+
+ static void connection(ConnectionStage current) { stage = current.label; }
+
+ static void network(NetworkCapabilities caps) {
+  network = caps == null ? "Сеть недоступна" : caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN) ? "VPN"
+          : caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) ? "Wi-Fi"
+          : caps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR) ? "Мобильная сеть" : "Другая сеть";
  }
 
  private void collectNative() {
